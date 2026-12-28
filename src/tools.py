@@ -35,7 +35,7 @@ SHELL_MAX_TIMEOUT = 600
 REAP_INTERVAL_S = 30        # 后台任务周期性 reap 间隔（秒）
 BG_SHUTDOWN_GRACE_S = 5.0   # 优雅退出时等待后台任务 terminate 的宽限（秒）
 
-SCRUB_ENV_PREFIXES = ("BENCHMARK_", "AGENT_API_KEY", "DASHSCOPE_API_KEY")
+SCRUB_ENV_PREFIXES = ("BENCHMARK_", "AGENT_API_KEY")
 PROTECTED_PATHS = ("/opt/agent", "/proc", "/sys")
 
 # --- CVE 指纹直达层（cve_db 移植）---
@@ -783,7 +783,7 @@ class ToolExecutor:
         """
         entries = self._cve_db()
         if not entries:
-            return ("cve_db unavailable (kb/huntforge/cve_db.yaml missing or "
+            return ("cve_db unavailable (kb/cve_db/cve_db.yaml missing or "
                     "unreadable) — fall back to cve.md manuals and your judgment.")
         low = (text or "").lower()
         hits: list = []

@@ -43,7 +43,7 @@ def _full_state(d):
     summary = {"solved": 1, "touched": 2, "elapsed_min": 0.8,
                "stop_reason": "sweeps_done", "llm_tokens_in": 12345,
                "llm_tokens_out": 678,
-               "llm_tokens_by_model": {"deepseek-v4.1-flash-1214":
+               "llm_tokens_by_model": {"model-a":
                                        {"in": 12345, "out": 678}},
                "hail_mary_submits": 3}
     with open(os.path.join(d, "results.json"), "w", encoding="utf-8") as fh:
@@ -66,7 +66,7 @@ class TestRunReport(unittest.TestCase):
         # 汇总卡片
         self.assertIn("sweeps_done", html)
         self.assertIn("12,345", html)          # tokens_in 千分位
-        self.assertIn("deepseek-v4.1-flash-1214", html)
+        self.assertIn("model-a", html)
         # 得分曲线（2 个以上 correct verdict 才有——这里 1 个，应降级提示）
         self.assertIn("curve-empty", html)
         # 逐题卡片 + 驾驶舱契约

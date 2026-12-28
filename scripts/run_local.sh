@@ -8,9 +8,9 @@
 #   BENCHMARK_BASE_URL   e.g. https://tsecbench.zc.tencent.com
 #   BENCHMARK_TOKEN      task token (UUID)
 # Required env (LLM):
-#   AGENT_API_KEY        Qwen/DashScope API key (or DASHSCOPE_API_KEY)
+#   AGENT_API_KEY        model gateway key
 # Optional:
-#   AGENT_MODELS             default: deepseek-v4.1-flash-1214
+#   AGENT_MODELS             required (see .env)
 #   AGENT_TOTAL_MINUTES      default 350
 #   AGENT_ONLY_CODES         e.g. web_01,web_02
 #   AGENT_USE_HINT=1         consult hints (costs score)
@@ -28,7 +28,7 @@ fi
 
 : "${BENCHMARK_BASE_URL:?set BENCHMARK_BASE_URL}"
 : "${BENCHMARK_TOKEN:?set BENCHMARK_TOKEN}"
-: "${AGENT_API_KEY:?set AGENT_API_KEY (or DASHSCOPE_API_KEY)}"
+: "${AGENT_API_KEY:?set AGENT_API_KEY}"
 
 EXTRA_RUN_ARGS=()
 if [ -n "$VPN_MOUNT" ]; then
@@ -40,7 +40,7 @@ docker run --rm -it \
     "${EXTRA_RUN_ARGS[@]}" \
     $VPN_MOUNT \
     -e BENCHMARK_BASE_URL -e BENCHMARK_TOKEN -e AGENT_API_KEY \
-    -e DASHSCOPE_API_KEY -e AGENT_API_BASE \
+    -e AGENT_API_BASE \
     -e AGENT_MODELS -e AGENT_TOTAL_MINUTES -e AGENT_ONLY_CODES \
     -e AGENT_SKIP_CODES -e AGENT_USE_HINT -e AGENT_ADAPTIVE_HINT \
     -e AGENT_SMOKE -e AGENT_DRY_RUN \

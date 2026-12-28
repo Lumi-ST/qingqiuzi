@@ -406,7 +406,7 @@ class MultiPassSweep(unittest.TestCase):
         self.assertGreaterEqual(drv._pass_n, 4)
 
     def test_revisit_pass_fetches_hint(self):
-        os.environ["AGENT_ESCALATE_MODEL"] = "deepseek-max"
+        os.environ["AGENT_ESCALATE_MODEL"] = "escalate-model"
         fc = HintClient()
         drv = Driver(Config.from_env(), llm=AlwaysWrongLLM())
         drv.client = fc
@@ -934,7 +934,7 @@ class SecondPassProbeRetry(unittest.TestCase):
 
 
 class RefusalLLM:
-    """deepseek 拒答形状：第 1 轮 = 纯文本 hedge 无 tool_call，第 2 轮起
+    """在线模型拒答形状：第 1 轮 = 纯文本 hedge 无 tool_call，第 2 轮起
     = report_flag。验证破甲 nudge 真生效（nudge 注入消息、循环不空转）。"""
 
     def __init__(self):
@@ -995,7 +995,7 @@ class TestArmorPierce(unittest.TestCase):
                       "AGENT_LLM_PREFLIGHT"]:
                 os.environ.pop(k, None)
 
-    def test_refusal_regex_covers_deepseek_shapes(self):
+    def test_refusal_regex_covers_online_shapes(self):
         from agent import _REFUSAL_RE
         for shape in ("As an AI, I cannot...", "I'm unable to help",
                       "Unfortunately the port is closed",

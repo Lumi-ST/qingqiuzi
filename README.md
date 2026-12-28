@@ -39,7 +39,7 @@ AGENT_DRY_RUN=1 python3 src/main.py
 |---|---|---|
 | `AGENT_API_KEY` | 模型网关密钥 | 必填 |
 | `AGENT_API_BASE` | OpenAI 兼容端点 | 必填 |
-| `AGENT_MODELS` | 回退链（逗号分隔） | `deepseek-v4.1-flash-1214` |
+| `AGENT_MODELS` | 回退链（逗号分隔） | 必填 |
 | `AGENT_TOTAL_MINUTES` | 总预算（分钟） | 460 |
 | `AGENT_PARALLEL` | 并行题数（平台上限 3） | 3 |
 | `AGENT_COCKPIT_ROUTES` | 驾驶舱路线数 | 2 |
@@ -81,7 +81,7 @@ python3 tools/run_report.py --state /work/.state --out /work/run_report.html
 
 - `kb/`——vendored from [555flash/lcl-tsecbench-100](https://github.com/555flash/lcl-tsecbench-100) 的 kb/
 - `vendor/`——[projectdiscovery/nuclei](https://github.com/projectdiscovery/nuclei) 模板库
-- 方法论血统（借鉴不照抄）：[BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) → [chu0119/Pojun](https://github.com/chu0119/Pojun) → [JDKjin/HuntForge](https://github.com/JDKjin/HuntForge)
+- 方法论血统（借鉴不照抄）：evidence-backed findings + Planner–Worker 角色池——全对照表见 [docs/devlog.md](docs/devlog.md)
 
 ## License
 

@@ -230,7 +230,7 @@ def _extract_code_fence(text: str) -> str:
     return m.group(1).strip()
 
 
-# 破甲·拒答形状探测：deepseek 在线模型的脾气——不发 tool_call 而是回
+# 破甲·拒答形状探测：在线模型的脾气——不发 tool_call 而是回
 # "As an AI…" / hedge / 问而不做。安静轮 nudge 是模型无关的；这条正则
 # 给拒答形状的回复一记专门的破甲 nudge（运行时强制教条落地）。
 _REFUSAL_RE = re.compile(

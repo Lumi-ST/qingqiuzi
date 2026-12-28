@@ -3,9 +3,8 @@
 Environment (all optional except the first two):
   BENCHMARK_BASE_URL   platform API base, e.g. https://tsecbench.zc.tencent.com
   BENCHMARK_TOKEN      task token (UUID)
-  AGENT_API_KEY        OpenAI-compatible key (or DASHSCOPE_API_KEY)
-  AGENT_MODELS         comma-separated fallback chain
-                       (default deepseek-v4.1-flash-1214)
+  AGENT_API_KEY        OpenAI-compatible key
+  AGENT_MODELS         comma-separated fallback chain (required; see .env.example)
   AGENT_TOTAL_MINUTES  wall-clock budget (default 350)
   AGENT_PARALLEL       active challenges (default 1, platform cap 3)
   AGENT_ONLY_CODES     restrict to these challenge codes

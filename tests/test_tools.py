@@ -54,16 +54,13 @@ class ToolTests(unittest.TestCase):
     @requires_bash
     def test_env_scrub(self):
         os.environ["BENCHMARK_TOKEN"] = "secret-token"
-        os.environ["DASHSCOPE_API_KEY"] = "test-secret"
         try:
             env = scrub_env()
             self.assertNotIn("BENCHMARK_TOKEN", env)
-            self.assertNotIn("DASHSCOPE_API_KEY", env)
             out = self.ex.shell("env | grep -c SECRET_ || true; echo $BENCHMARK_TOKEN")
             self.assertNotIn("secret-token", out)
         finally:
             os.environ.pop("BENCHMARK_TOKEN", None)
-            os.environ.pop("DASHSCOPE_API_KEY", None)
 
     def test_protected_paths(self):
         self.assertIn("refused", self.ex.read_file("/opt/agent/src/main.py"))

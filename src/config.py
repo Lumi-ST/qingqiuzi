@@ -98,7 +98,7 @@ class Config:
     # --- LLM (OpenAI-compatible endpoint) ---
     api_base: str = ""   # 无烤死默认：AGENT_API_BASE 必填（.env.example 有模板）
     api_key: str = ""
-    models: list = field(default_factory=lambda: ["deepseek-v4.1-flash-1214"])
+    models: list = field(default_factory=list)
     llm_timeout: int = 180
     # --- Scheduling / budget ---
     total_minutes: int = 350          # wall-clock budget for the whole run
@@ -139,8 +139,6 @@ class Config:
 
         models_raw = _env("AGENT_MODELS") or _env("AGENT_MODEL")
         models = [m.strip() for m in models_raw.split(",") if m.strip()] if models_raw else []
-        if not models:
-            models = ["deepseek-v4.1-flash-1214"]
 
         only = [c.strip() for c in _env("AGENT_ONLY_CODES").split(",") if c.strip()]
         skip = [c.strip() for c in _env("AGENT_SKIP_CODES").split(",") if c.strip()]
@@ -150,7 +148,7 @@ class Config:
             base_url=_env("BENCHMARK_BASE_URL").rstrip("/"),
             token=_env("BENCHMARK_TOKEN"),
             api_base=_env("AGENT_API_BASE"),
-            api_key=_env("AGENT_API_KEY") or _env("DASHSCOPE_API_KEY"),
+            api_key=_env("AGENT_API_KEY"),
             models=models,
             llm_timeout=_env_int("AGENT_LLM_TIMEOUT", 180),
             total_minutes=_env_int("AGENT_TOTAL_MINUTES", 350),
@@ -188,7 +186,7 @@ class Config:
         if not self.token:
             problems.append("BENCHMARK_TOKEN is not set")
         if not self.api_key:
-            problems.append("AGENT_API_KEY (or DASHSCOPE_API_KEY) is not set")
+            problems.append("AGENT_API_KEY is not set")
         if self.parallel > 4:
             problems.append("AGENT_PARALLEL above 4; clamping to 4")
             self.parallel = 4
