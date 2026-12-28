@@ -1,4 +1,4 @@
-﻿# 青丘子 (Qingqiuzi)
+# 青丘子 (Qingqiuzi)
 
 九尾狐学者——腾讯 TSecBench 网络攻防评测的自研解题 Agent。
 
@@ -14,7 +14,7 @@
 - **三账本记忆**——ASSETS / FACTS / TRIED，解出题经验归档跨题注入
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；456MB 镜像开机即解题
-- **168 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **177 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -31,7 +31,50 @@ python3 mock/mock_platform.py &
 AGENT_DRY_RUN=1 python3 src/main.py
 ```
 
-平台托管模式：上传 `agent.tar.gz`（`docker save … | gzip`）+ `.env` 配对，镜像启动自动解题。
+平台托管模式：上传 `agent-tencent.tar.gz`（`docker save … | gzip`）+ `.env`
+配对，镜像启动自动解题。
+
+## 两个镜像，一套大脑
+
+同一套工具链 / 知识库 / 代码 / 纪律链，只差驾驶方式。Dockerfile 用
+`--build-arg ENTRYPOINT_SCRIPT` 切入口——COPY 层的缓存键含被匹配文件本身，
+所以换入口只重跑入口层与其后三层，前面 apt / pip / nuclei / kb 全部复用。
+
+| | 腾讯平台版 | 公司内部渗透版 |
+|---|---|---|
+| 镜像 | `qingqiuzi:latest` / `tsec-agent:latest` | `qingqiuzi-pentest:latest` |
+| tar | `agent-tencent.tar.gz` | `agent.tar.gz` |
+| 入口 | `docker/entrypoint.sh` | `docker/entrypoint-pentest.sh` |
+| 契约 | 开机自动解题：对账 → 调度 → 关容器 → 崩了自动重启 | 无平台契约：`PENTEST_TARGET` 打一枪出报告；没给靶机且有 TTY 就进 bash 工作台 |
+| 必填 env | `BENCHMARK_BASE_URL` / `BENCHMARK_TOKEN` / `AGENT_*` | 只有 `AGENT_API_KEY` / `AGENT_MODELS` |
+| 产物 | `results.json` + `events.jsonl` + 报表页 | `pentest_report.md` + `notes_pentest.md` 三账本 |
+| 停止判据 | 收满 `flag_count` 面旗 | 打满预算/步数（`flag_count=0`，渗透是持续探索） |
+
+内部版复用同一批件——`ToolExecutor` 的全部工具、`LLMClient` 的回退链与
+无工具降级、`load_knowledge` 的维度选册、`Driver._auto_recon` 的增强侦察、
+`Solver` 的工具循环 / 看门狗 / 反鬼打墙 / 三账本纪律。`report_flag` 在内部版
+里就是"记一条发现"，没有平台裁决。换掉的只有"谁在评分"的措辞
+（`PentestSolver.FRAMING` 子串替换；`tests/test_pentest.py` 有一条哨兵用例
+逐键断言 FRAMING 仍是 agent.py 里的真实子串，措辞漂移即报警，不会静默退回
+赛台口吻）。
+
+```bash
+# 构建渗透版（与平台版共用同一 Dockerfile）
+docker build -f docker/Dockerfile \
+    --build-arg ENTRYPOINT_SCRIPT=entrypoint-pentest.sh \
+    -t qingqiuzi-pentest:latest .
+
+# 打一枪出报告
+docker run --rm -e AGENT_API_KEY -e AGENT_MODELS \
+    -e PENTEST_TARGET=https://10.0.0.5/ -e PENTEST_GOALS="拿 flag" \
+    qingqiuzi-pentest:latest
+
+# 本地运行器（等价 scripts/run_local.sh，只是不需要平台 env）
+./scripts/run_local_pentest.sh https://10.0.0.5/ "拿 flag, 找内网跳板"
+
+# 直接跑 CLI；--chat 跑完进 REPL 接着打（账本跨轮累积）
+python3 src/pentest.py -t 10.0.0.5:1337 -g "协议题" --chat
+```
 
 ## 配置
 
@@ -54,15 +97,16 @@ src/
   main.py         入口——启动即自动解题
   driver.py       编排：对账 → 调度 → 时间盒解题 → 关容器
   agent.py        LLM + 工具循环（系统提示 / 预算 / 停转 nudge）
+  pentest.py      内部渗透版入口——无平台契约，指着靶机打 + 出报告
   llm.py          OpenAI 兼容客户端（回退链 / 截断重试 / token 记账）
   tools.py        工具执行器（http/shell/tcp/nmap/sqlmap 等 11 工具，session 隔离）
   crypto.py       确定性解密管线
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            168 项
+tests/            177 项
 tools/            run_report.py 报表页 + events CSV 挖掘
-docker/           Dockerfile + entrypoint
+docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
 
 ## 报表页

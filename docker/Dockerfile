@@ -96,7 +96,16 @@ COPY src/ /opt/agent/src/
 COPY kb/ /opt/agent/kb/
 # 报表页生成器（run_report.py）：挂载 /work 后可在容器内一键出 HTML 报表
 COPY tools/ /opt/agent/tools/
-COPY docker/entrypoint.sh /opt/agent/entrypoint.sh
+# 两个镜像共用同一套工具链 / 知识库 / 代码，只差驾驶方式：
+#   默认   = 腾讯平台版（开机自动解题、平台对账、崩了自动重启）
+#   渗透版 = 公司内部版（PENTEST_TARGET 打一枪出报告；无 TTY 时进工作台）
+#     docker build -f docker/Dockerfile \
+#       --build-arg ENTRYPOINT_SCRIPT=entrypoint-pentest.sh \
+#       -t qingqiuzi-pentest:latest .
+# COPY 的缓存键含被匹配文件本身，换入口只重跑本层与其后三层——前面
+# 那些 apt / pip / nuclei / kb 层照样复用，两个镜像因此共享体积。
+ARG ENTRYPOINT_SCRIPT=entrypoint.sh
+COPY docker/${ENTRYPOINT_SCRIPT} /opt/agent/entrypoint.sh
 # 配置兜底：只烤 .env.example（模板，无密钥）——真实 .env 由平台配对挂载
 # /work/.env（优先级更高）或 run_local 的 -e 注入，tar 包本身不带密钥
 # （config.py "credential-free by design"）。显式文件名保证缺失时构建不炸。
