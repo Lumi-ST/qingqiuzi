@@ -112,7 +112,7 @@ class DriverE2E(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": f"http://127.0.0.1:{self.port}",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": os.path.join(tmp, "work"),
             "AGENT_STATE_DIR": os.path.join(tmp, "state"),
             "AGENT_TOTAL_MINUTES": "10",

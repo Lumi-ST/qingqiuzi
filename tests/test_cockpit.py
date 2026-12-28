@@ -78,7 +78,7 @@ class TestCockpitFanout(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": os.path.join(work, "state"),
             "AGENT_TOTAL_MINUTES": "60",       # 充裕预算 -> recovery 可达
@@ -148,7 +148,7 @@ class TestCockpitFanout(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": os.path.join(work, "state"),
             "AGENT_MAX_STEPS": "6",

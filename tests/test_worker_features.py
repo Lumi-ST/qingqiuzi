@@ -273,7 +273,7 @@ class SecondPass(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "60",       # 充裕预算 -> 允许二轮
@@ -312,7 +312,7 @@ class SecondPass(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "10",       # < second_pass_min(20) -> 无二轮
@@ -373,7 +373,7 @@ class MultiPassSweep(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": self.work,
             "AGENT_STATE_DIR": self.state,
             "AGENT_TOTAL_MINUTES": "60",       # 充裕预算 -> 持续扫尾
@@ -446,7 +446,7 @@ class HuntForgeDiscipline(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": self.work,
             "AGENT_STATE_DIR": self.state,
             "AGENT_TOTAL_MINUTES": "60",
@@ -870,7 +870,7 @@ class SecondPassProbeRetry(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "60",
@@ -909,7 +909,7 @@ class SecondPassProbeRetry(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "60",
@@ -963,7 +963,7 @@ class TestArmorPierce(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "60",

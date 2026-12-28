@@ -125,7 +125,7 @@ def _make_driver(fc: FakeClient, llm=None) -> Driver:
     os.environ.update({
         "BENCHMARK_BASE_URL": "http://127.0.0.1:1",   # unused; fc injected
         "BENCHMARK_TOKEN": "test-token",
-        "AGENT_API_KEY": "sk-test",
+        "AGENT_API_KEY": "test-key",
         "AGENT_WORKDIR": os.path.join(tmp, "work"),
         "AGENT_STATE_DIR": os.path.join(tmp, "state"),
         "AGENT_TOTAL_MINUTES": "10",

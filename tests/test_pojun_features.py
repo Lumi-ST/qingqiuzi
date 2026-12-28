@@ -199,7 +199,7 @@ class RecoveryWiring(unittest.TestCase):
         os.environ.update({
             "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
             "BENCHMARK_TOKEN": "test-token",
-            "AGENT_API_KEY": "sk-test",
+            "AGENT_API_KEY": "test-key",
             "AGENT_WORKDIR": work,
             "AGENT_STATE_DIR": state,
             "AGENT_TOTAL_MINUTES": "60",

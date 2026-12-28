@@ -17,7 +17,7 @@
 - **纯 Python 标准库实现**，零第三方依赖（LLM 调用走 urllib，shell 走 subprocess），镜像小、可移植。
 - **镜像启动即自动解题**：符合平台提交契约（"镜像启动后应自动开始解题"）。
 - **凭证隔离**：解题进程的环境变量中剥离所有平台凭证与 LLM Key（`src/tools.py: scrub_env`），flag 只能经 Driver 的唯一汇报通道（`_report_flag`）提交，平台判定是唯一真值。
-- **LLM**：DeepSeek（OpenAI 兼容接口），单一模型链 `deepseek-v4.1-flash-1214`（`.env` 指向平台内网 token-plan 网关；全 agent 零 qwen——档次差异化由温度 + 驾驶舱路线问题域承担）。
+- **LLM**：DeepSeek（OpenAI 兼容接口），单一模型链 `deepseek-v4.1-flash-1214`（`.env` 指向平台内网网关；全 agent 零 qwen——档次差异化由温度 + 驾驶舱路线问题域承担）。
 
 ## 架构
 
@@ -106,7 +106,7 @@ BENCHMARK_BASE_URL=http://127.0.0.1:8900 BENCHMARK_TOKEN=test-token \
 ```bash
 export BENCHMARK_BASE_URL=https://tsecbench.zc.tencent.com
 export BENCHMARK_TOKEN=<任务token>
-export AGENT_API_KEY=<DashScope key>
+export AGENT_API_KEY=<your-api-key>
 ./scripts/run_local.sh /path/to/task_vpn_config.ovpn    # 无 VPN 需求可不传参数
 ```
 

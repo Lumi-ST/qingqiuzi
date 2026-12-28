@@ -54,7 +54,7 @@ class ToolTests(unittest.TestCase):
     @requires_bash
     def test_env_scrub(self):
         os.environ["BENCHMARK_TOKEN"] = "secret-token"
-        os.environ["DASHSCOPE_API_KEY"] = "sk-secret"
+        os.environ["DASHSCOPE_API_KEY"] = "test-secret"
         try:
             env = scrub_env()
             self.assertNotIn("BENCHMARK_TOKEN", env)

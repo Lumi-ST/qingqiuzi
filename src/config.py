@@ -96,7 +96,7 @@ class Config:
     base_url: str = ""
     token: str = ""
     # --- LLM (OpenAI-compatible, e.g. DashScope compatible-mode for Qwen) ---
-    api_base: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_base: str = ""   # 无烤死默认：AGENT_API_BASE 必填（.env.example 有模板）
     api_key: str = ""
     models: list = field(default_factory=lambda: ["deepseek-v4.1-flash-1214"])
     llm_timeout: int = 180
@@ -149,7 +149,7 @@ class Config:
             env_file=env_file,
             base_url=_env("BENCHMARK_BASE_URL").rstrip("/"),
             token=_env("BENCHMARK_TOKEN"),
-            api_base=_env("AGENT_API_BASE", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            api_base=_env("AGENT_API_BASE"),
             api_key=_env("AGENT_API_KEY") or _env("DASHSCOPE_API_KEY"),
             models=models,
             llm_timeout=_env_int("AGENT_LLM_TIMEOUT", 180),
