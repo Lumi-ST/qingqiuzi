@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
-"""run-75495 终版 CSV 深挖（557 行）。只读不写，输出到 stdout。"""
+"""run-75495 终版 CSV 深挖（557 行）。只读不写，输出到 stdout。
+
+CSV 路径：argv[1] 或环境变量 TSEC_EVENTS_CSV；默认找同目录
+run-75495-events.csv（平台导出的 events 表）。
+"""
 import csv
 import collections
+import os
 import re
+import sys
 from datetime import datetime
 
-PATH = r"C:\Users\chenx13\Downloads\run-75495-events (2).csv"
+PATH = os.environ.get("TSEC_EVENTS_CSV") or (
+    sys.argv[1] if len(sys.argv) > 1 else "run-75495-events.csv")
 rows = list(csv.DictReader(open(PATH, encoding="utf-8-sig")))
 
 def ts(r):

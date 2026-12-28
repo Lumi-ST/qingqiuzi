@@ -541,7 +541,7 @@ knowledge 只喂 playbook 不喂选角。
 | 问 | 答 / 落地 |
 |---|---|
 | 能传吗 | **能**：`.gitignore`（密钥/tar 包/pycache 不入库）+ `.env.example`（模板，qwen 尾巴已扫净）+ `LICENSE`（MIT）+ CI（`.github/workflows/tests.yml`：ubuntu py3.11 全量 unittest）。`vendor/` 56MB nuclei 模板**入库**（构建必需，单文件 <100MB 限）；`agent.tar.gz` 455MB 走 **Releases**（git 单文件 100MB 限）；Windows 侧无 git，**服务器侧 git init + push**（git 2.53） |
-| 有意义吗 | **有**，四条实利：① 版本控制取代 scp+md5 纪律（历史即账本）② CI 自动回归 ③ 作品集/可见度（README 账本已半是博客）④ 灾备不系于 172.21.1.170 单机 |
+| 有意义吗 | **有**，四条实利：① 版本控制取代 scp+md5 纪律（历史即账本）② CI 自动回归 ③ 作品集/可见度（README 账本已半是博客）④ 灾备不系于办公网内网单机 |
 | 有界面吗 | **现在有**：`tools/run_report.py`——读 results.json / events.jsonl / summary.json 出**单文件报表页**（零依赖、离线可开、镜像内也带）：汇总卡片（solved/token 分账/stop_reason）、得分曲线（correct flag_verdict 累计，inline SVG）、逐题卡片（状态徽章 + **驾驶舱契约表**）、事件时间线（按旗子/驾驶舱/生命周期/LLM/技能分组过滤）。`summary.json` 由 driver 新落盘（原来只 print）。本地跑：`mock/mock_platform.py` 假平台 + 卷挂载 /work，一条命令出报表 |
 
 测试：`tests/test_run_report.py` **5 项**（全件出全页 / 曲线两点门限 /
