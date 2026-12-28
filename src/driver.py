@@ -1060,6 +1060,8 @@ class Driver:
                 self.log_event("llm_preflight", ok=False, error=str(e)[:200])
                 print(f"[preflight] llm=AUTH FAILED (fatal): {str(e)[:120]}",
                       flush=True)
+                self._write_summary(
+                    self._early_summary("preflight_auth_failed"))
                 return 2
             except Exception as e:  # noqa: BLE001
                 self.log_event("llm_preflight", ok=False, error=str(e)[:200])
@@ -1087,15 +1089,18 @@ class Driver:
             queue = self._build_queue()
         except TaskNotFound as e:
             log.error("task_not_found — check BENCHMARK_TOKEN: %s", e)
+            self._write_summary(self._early_summary("task_not_found"))
             return 3
         except (BenchError, TransportError) as e:
             log.error("cannot list challenges: %s", e)
+            self._write_summary(self._early_summary("bench_error"))
             return 3
 
         self.log_event("queue_built", count=len(queue),
                        codes=[c.unique_code for c in queue])
         if not queue:
             log.info("nothing to do (all completed or filtered out)")
+            self._write_summary(self._early_summary("empty_queue"))
             return 0
 
         with self._lock:
@@ -1176,6 +1181,32 @@ class Driver:
                 json.dump(summary, fh, ensure_ascii=False, indent=2)
         except OSError:
             pass
+
+    def _early_summary(self, stop_reason: str) -> dict:
+        """早退死因：终版 summary 之前也写 summary.json——平台没日志时，
+        /work 里仍能看到为什么死（rc=0/2/3 都是秒退路径）。"""
+        llm = getattr(self, "llm", None)
+
+        def g(name, default=0):
+            return getattr(llm, name, default) if llm is not None else default
+
+        return {
+            "solved": 0,
+            "touched": len(self.results),
+            "elapsed_min": round((time.time() - self.start_ts) / 60, 1),
+            "stop_reason": stop_reason,
+            "llm_calls": g("calls"),
+            "llm_failures": g("failures"),
+            "llm_no_tools_fallbacks": g("no_tools_fallbacks"),
+            "llm_simple_tools_fallbacks": g("simple_tools_fallbacks"),
+            "llm_truncated": g("truncated"),
+            "llm_tokens_in": g("tokens_in"),
+            "llm_tokens_out": g("tokens_out"),
+            "llm_tokens_by_model": {},
+            "hail_mary_submits": self._auto_submits,
+            "llm_model": g("last_model", ""),
+            "results_file": self.results_path,
+        }
 
     # ------------------------------------------------------------ worker pool
     def _run_pass(self) -> None:
