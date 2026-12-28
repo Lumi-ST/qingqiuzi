@@ -231,7 +231,7 @@ def build_html(results, events, summary) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TSecBench Agent · Run Report</title>
+<title>青丘子 · TSecBench Run Report</title>
 <style>
 :root {{ color-scheme: dark; }}
 body {{ background:#0b1120; color:#e5e7eb; font-family:ui-monospace,'Cascadia Mono',Consolas,monospace; margin:0; padding:24px; }}
@@ -268,7 +268,7 @@ h3 {{ font-size:14px; margin:0 0 6px; }}
 </style>
 </head>
 <body>
-<h1>TSecBench Agent · Run Report</h1>
+<h1>青丘子 · Run Report</h1>
 <div class="sub">run_report.py 生成 · 数据源 results.json / events.jsonl / summary.json</div>
 
 <h2>汇总</h2>
