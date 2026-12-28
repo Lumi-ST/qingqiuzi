@@ -3,7 +3,7 @@
 Environment (all optional except the first two):
   BENCHMARK_BASE_URL   platform API base, e.g. https://tsecbench.zc.tencent.com
   BENCHMARK_TOKEN      task token (UUID)
-  AGENT_API_KEY        Qwen/DashScope key (or DASHSCOPE_API_KEY)
+  AGENT_API_KEY        OpenAI-compatible key (or DASHSCOPE_API_KEY)
   AGENT_MODELS         comma-separated fallback chain
                        (default deepseek-v4.1-flash-1214)
   AGENT_TOTAL_MINUTES  wall-clock budget (default 350)
@@ -43,7 +43,7 @@ def main() -> int:
     cfg = Config.from_env()
     log = logging.getLogger("main")
 
-    log.info("tsecbench-agent starting | base=%s models=%s budget=%dmin env_file=%s",
+    log.info("qingqiuzi starting | base=%s models=%s budget=%dmin env_file=%s",
              cfg.base_url or "(unset)", cfg.models, cfg.total_minutes,
              cfg.env_file or "-")
 

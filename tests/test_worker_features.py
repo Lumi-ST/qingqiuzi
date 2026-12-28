@@ -431,8 +431,8 @@ class SolveLLM:
                                                  {"flag": "flag{right}"})}}]}
 
 
-class HuntForgeDiscipline(unittest.TestCase):
-    """HuntForge 容器纪律移植：同题硬上限 / 失速看门狗 / 经验归档。"""
+class RunnerDiscipline(unittest.TestCase):
+    """容器纪律移植：同题硬上限 / 失速看门狗 / 经验归档。"""
 
     ENV_KEYS = ["BENCHMARK_BASE_URL", "BENCHMARK_TOKEN", "AGENT_API_KEY",
                 "AGENT_WORKDIR", "AGENT_STATE_DIR", "AGENT_TOTAL_MINUTES",
@@ -851,7 +851,7 @@ class CloudQuirks(unittest.TestCase):
                     return {"role": "assistant", "content": "done", "tool_calls": []}
 
             solver = Solver(DirtyLLM(), ex, "c1")
-            # flag_count=2：单旗即停语义（HuntForge #6 移植）下，
+            # flag_count=2：单旗即停语义（#6 移植）下，
             # 1/1 会在第一旗后 break——两面旗才能测到第二步的脏参数救援
             res = solver.solve(Challenge(unique_code="c1", flag_count=2),
                                [], "", time.time() + 30, 6)

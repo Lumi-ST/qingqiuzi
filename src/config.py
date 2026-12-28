@@ -92,10 +92,10 @@ def _load_env_file() -> str:
 
 @dataclass
 class Config:
-    # --- TSecBench platform ---
+    # --- platform ---
     base_url: str = ""
     token: str = ""
-    # --- LLM (OpenAI-compatible, e.g. DashScope compatible-mode for Qwen) ---
+    # --- LLM (OpenAI-compatible endpoint) ---
     api_base: str = ""   # 无烤死默认：AGENT_API_BASE 必填（.env.example 有模板）
     api_key: str = ""
     models: list = field(default_factory=lambda: ["deepseek-v4.1-flash-1214"])
@@ -108,7 +108,7 @@ class Config:
     per_challenge_max: int = 90       # cap per challenge when there is slack
     second_pass_min: int = 20         # 剩余时间超过该值时启动二轮扫尾（未解题再攻一轮）
     max_passes: int = 12              # 多轮扫尾上限（run 74815 教训：67min 跑完 460min 预算早退）
-    # --- HuntForge 容器纪律移植 ---
+    # --- 容器纪律移植 ---
     max_attempts_per_challenge: int = 6   # 同题 solver 次数硬上限（主+recovery 合计）
     stall_fraction: float = 0.25          # 失速看门狗：单题吃掉总预算该比例 -> 降权（不杀）
     # --- Runtime paths ---
@@ -123,7 +123,7 @@ class Config:
     llm_preflight: bool = True        # 启动时一次 LLM 连通性预检
     escalate_model: str = ""          # recovery/二轮升级模型（优先于配置链）
     escalate_on_hard: bool = True     # 阴招·难题重炮：hard 题首攻即用升级模型
-    cockpit_routes: int = 2           # 驾驶舱并行路线数（HuntForge 模式 A 移植；
+    cockpit_routes: int = 2           # 驾驶舱并行路线数（模式 A 移植；
                                       # 0/1 = 旧版单发 recovery，≥2 = 委派 fan-out，上限 3）
     smoke: bool = False               # list challenges and exit
     dry_run: bool = False             # no submits

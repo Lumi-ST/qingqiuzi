@@ -1,10 +1,10 @@
-"""Pojun/ARTEX-inspired features — adapted, not copied:
+"""账本与升级特性：
 
   * 三账本纪律 (three-ledger notes): ASSETS / FACTS / TRIED in the system
-    prompt, never-repeat-TRIED rule, evidence-pointer rule (Pojun-skill);
+    prompt, never-repeat-TRIED rule, evidence-pointer rule;
   * Auditor 第二生命种子协议 (third perspective of the three-view protocol),
     injected by the driver on recovery;
-  * 升级模型路由 (CTF-ized take on Pojun's multi-channel LLM polling):
+  * 升级模型路由（escalation model routing）：
     AGENT_ESCALATE_MODEL goes first for the recovery pass, configured chain
     stays as fallback;
   * Recovery wiring end-to-end: driver passes model_override + AUDITOR_NOTE.

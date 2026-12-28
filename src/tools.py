@@ -38,8 +38,8 @@ BG_SHUTDOWN_GRACE_S = 5.0   # 优雅退出时等待后台任务 terminate 的宽
 SCRUB_ENV_PREFIXES = ("BENCHMARK_", "AGENT_API_KEY", "DASHSCOPE_API_KEY")
 PROTECTED_PATHS = ("/opt/agent", "/proc", "/sys")
 
-# --- CVE 指纹直达层（HuntForge cve_db 移植）---
-_CVE_DB_RELS = ("huntforge", "cve_db.yaml")
+# --- CVE 指纹直达层（cve_db 移植）---
+_CVE_DB_RELS = ("cve_db", "cve_db.yaml")
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 
@@ -272,7 +272,7 @@ class ToolExecutor:
         # web 题常见"先登录再访问内页"的会话链；无 cookie 会在登录后断链。
         self._cookie_jars: dict = {}           # netloc -> CookieJar
         self._cookies_lock = threading.Lock()
-        # --- 原始 TCP 会话（HuntForge f1 协议题移植）---
+        # --- 原始 TCP 会话（f1 协议题移植）---
         # 协议题（EchoDeck:1337、Baudline:1515 这类非 HTTP 端口）需要
         # "连上→发→读→再发"的多轮交互；socket 按 (host, port, session)
         # 键控保活，跨调用复用，shutdown 时统一关闭。
@@ -459,7 +459,7 @@ class ToolExecutor:
         if not re.match(r"^https?://", url):
             url = "http://" + url
         method = (method or "GET").upper()
-        hdrs = {"User-Agent": "Mozilla/5.0 (compatible; tsecbench-agent/0.1)"}
+        hdrs = {"User-Agent": "Mozilla/5.0 (compatible; qingqiuzi/0.2)"}
         if headers:
             hdrs.update({str(k): str(v) for k, v in headers.items()})
         data = body.encode("utf-8") if body else None
@@ -508,7 +508,7 @@ class ToolExecutor:
     def tcp(self, host: str, port: int, payload: str = "",
             encoding: str = "text", timeout: int = 8, session: str = "",
             newline: bool = True) -> str:
-        """原始 TCP 收发（HuntForge f1 协议题移植：HELP 枚举→边界攻击→reveal）。
+        """原始 TCP 收发（f1 协议题移植：HELP 枚举→边界攻击→reveal）。
 
         同一 (host, port, session) 的 socket 跨调用保活——协议交互本来就是
         多轮的：先发空 payload 读 banner，再发命令读应答。EOF/超时都算正常
@@ -775,7 +775,7 @@ class ToolExecutor:
         return cand if os.path.isdir(cand) else None
 
     def cve_match(self, text: str, limit: int = 5) -> str:
-        """指纹 → 模板直达层（HuntForge cve_db 移植，零 LLM 成本）。
+        """指纹 → 模板直达层（cve_db 移植，零 LLM 成本）。
 
         喂侦察事实（响应头/正文片段/URL 路径/技术栈），命中指纹的 CVE 条目
         按 severity+confidence 排序返回：攻击路径、内置 payload 模板、

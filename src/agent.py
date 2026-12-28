@@ -355,7 +355,7 @@ class Solver:
                      "different port/protocol — try `nc -z`, nmap top-1000, or "
                      "https before concluding it is down.\n")
         # 跨尝试记忆：driver 在二轮/recovery 时把上一轮的 notes 读回来
-        # （Pojun 三账本纪律的 CTF 化：资产/事实/试错，禁重复 + 证据锚点）
+        # （三账本纪律的 CTF 化：资产/事实/试错，禁重复 + 证据锚点）
         base += (f"\n\n## Notes file — three ledgers (cross-attempt memory)\n"
                  f"Keep `notes_{self.code}.md` via write_file as THREE ledgers:\n"
                  f"  ## ASSETS — endpoints, ports, credentials, versions, tech "
@@ -439,11 +439,11 @@ class Solver:
                              "content": "[harness pre-recon] Facts already gathered "
                                         "for you — trust them, build on them, don't "
                                         "just repeat them:\n" + pre_recon})
-        # auditor 种子协议（Pojun 三视角的第三视角）：recovery 时由 driver 注入
+        # auditor 种子协议（三视角的第三视角）：recovery 时由 driver 注入
         if seed_note:
             messages.append({"role": "user", "content": seed_note})
 
-        self._last_new_info_step = 0   # 信息增益判据：收割/拿旗时重置（HuntForge 纪律）
+        self._last_new_info_step = 0   # 信息增益判据：收割/拿旗时重置（纪律）
         quiet_rounds = 0
         consecutive_llm_errors = 0
         llm_down = False
@@ -462,7 +462,7 @@ class Solver:
             if self._abandoned():
                 self.log.warning("solver %s abandoned by watchdog", self.code)
                 break
-            # HuntForge 缺陷 #6：命中即停全部探测——旗子集齐就别让模型
+            # 缺陷 #6：命中即停全部探测——旗子集齐就别让模型
             # 继续烧步数（他们 ai-demo 命中后重复提交 56 次；我们 run 75495
             # 的 Vatworks 双旗后连喷 6 发同族）。剩余槽位让给下一题，
             # 循环外的 hail-mary 兜底照旧（集齐时它也不喷）。
@@ -548,7 +548,7 @@ class Solver:
                     quiet_rounds = 0
                     continue
                 # Model went quiet：第 1 轮 nudge，第 2 轮起走"最后推退"逻辑
-                # （见下，ARTEX 细节 4 移植——预算宽裕时不许模型收工走人）。
+                # （见下，细节 4 移植——预算宽裕时不许模型收工走人）。
                 quiet_rounds += 1
                 if self.steps >= max_steps - 1:
                     break   # 步数预算用尽：正常收尾（hail-mary 在循环外兜底）
@@ -567,7 +567,7 @@ class Solver:
                                  "call (shell/http/report_flag).")
                     messages.append({"role": "user", "content": nudge})
                     continue
-                # ARTEX 细节 4 移植（goal_met 从工具集解绑）：槽位是平台的，
+                # 细节 4 移植（goal_met 从工具集解绑）：槽位是平台的，
                 # 不是模型的——旗子没集齐且预算宽裕（<75% 步数）时，第 2 轮
                 # 安静不许走人，发"最后推退"；第 3 轮才放行。
                 # 多旗尾巴（run 75495 教训）：拿首旗后模型安静、只剩
@@ -651,7 +651,7 @@ class Solver:
                         messages.append({"role": "user", "content": note})
 
             # stagnation nudge（信息增益判据：收割到新 flag 形状 token
-            # 或 flag 被接受时重置——HuntForge"无新信息立即换方向"纪律）
+            # 或 flag 被接受时重置——"无新信息立即换方向"纪律）
             if self.steps - self._last_new_info_step >= 12:
                 messages.append({"role": "user",
                                  "content": "[system] No new ground covered in a while. "
@@ -765,7 +765,7 @@ class Solver:
         自动提交——错误猜测不扣分、duplicate 幂等，弱模型自己没注意到旗子，
         也让平台裁决替它把话说完。模型已提交过的不重复。"""
         sent = 0
-        # 旗子集齐：不喷了（HuntForge #6 同族——run 75495 命中率分母
+        # 旗子集齐：不喷了（#6 同族——run 75495 命中率分母
         # 被 hail-mary 灌水，答错虽免费但白烧 API 调用与注意力）。
         if ((ch.flag_count or 0) > 0
                 and len(self.flags_accepted) >= ch.flag_count):

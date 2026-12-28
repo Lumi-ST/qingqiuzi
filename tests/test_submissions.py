@@ -1,10 +1,10 @@
-"""HuntForge submission-technical.md 移植批（run 75495 CSV 深挖的后续）：
+"""提交协议 + 协议直达工具：
 
-  * **tcp 工具**——f1 协议题直达：EchoDeck:1337 / Baudline:1515 这类
-    非 HTTP 端口，光有 http 工具 = 协议题零提交。同 session socket 保活，
-    多轮交互（读 banner → 发命令 → 读应答）。
-  * **大小写变体提交回退**——"实盘失败提交多为大小写变体"（flag{↔FLAG{}），
-    答错零成本：判错自动换形态再交，每 (code, variant) 只试一次防回环。
+  * **tcp 工具**——非 HTTP 端口直达（1337/1515 类协议题）：同 session
+    socket 保活，多轮交互（读 banner → 发命令 → 读应答）。光有 http
+    工具 = 协议题零提交。
+  * **大小写变体提交回退**——flag{↔FLAG{}，答错零成本：判错自动换形态
+    再交，每 (code, variant) 只试一次防回环。
   * **知识行**——base.md 的双容器"两个都打" + 协议题 tcp 指路。
 """
 from __future__ import annotations
@@ -223,7 +223,7 @@ class TcpTool(unittest.TestCase):
 
 # ------------------------------------------------------------- 缺陷 #11：截断重试
 class TestTruncationRetry(unittest.TestCase):
-    """HuntForge #11：推理模型把 max_tokens 耗在 reasoning 上、tool call
+    """#11：推理模型把 max_tokens 耗在 reasoning 上、tool call
     被拦腰切断（他们实测 ~1/3 概率）。修法：翻倍自动重试一次，每次尝试计量。"""
 
     def _client_with_bodies(self, bodies):
@@ -474,9 +474,9 @@ class TestPreflightAuthFatal(unittest.TestCase):
         self.assertEqual(drv.run(), 2)    # 密钥全链被拒：当场判死，不烧预算
 
 
-# ------------------------------------------------- HuntForge 假设驱动：信息增益判据
+# ------------------------------------------------- 假设驱动：信息增益判据
 class TestInfoGainStagnation(unittest.TestCase):
-    """HuntForge 纪律"同一端点无新信息立即换方向"的移植：停转计数器
+    """纪律"同一端点无新信息立即换方向"的移植：停转计数器
     不再每 12 步无脑开火——收割到新 flag 形状 token 或 flag 被接受时重置。"""
 
     def test_flag_nudge_resets_stagnation(self):

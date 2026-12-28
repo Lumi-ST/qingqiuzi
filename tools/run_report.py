@@ -4,7 +4,7 @@
 读 state_dir/{results.json, events.jsonl, summary.json}，产出 run_report.html：
   - 汇总卡片：solved/touched、耗时、stop_reason、token 账、hail-mary
   - 得分曲线：correct flag_verdict 的 awarded 累计（inline SVG）
-  - 逐题卡片：状态徽章 / flags / steps / 驾驶舱契约 / 关键事件计数
+  - 逐题卡片：状态徽章 / flags / steps / 路线契约 / 关键事件计数
   - 事件时间线：按类型分组过滤（客户端 JS，数据内嵌页面）
 
 数据缺失一律降级为空区（半程 run 也出报表），不炸。
@@ -231,7 +231,7 @@ def build_html(results, events, summary) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>青丘子 · TSecBench Run Report</title>
+<title>青丘子 · Run Report</title>
 <style>
 :root {{ color-scheme: dark; }}
 body {{ background:#0b1120; color:#e5e7eb; font-family:ui-monospace,'Cascadia Mono',Consolas,monospace; margin:0; padding:24px; }}

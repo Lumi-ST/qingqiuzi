@@ -1,7 +1,6 @@
 """确定性攻击面层：crypto 解密管线 + CVE 指纹直达层。
 
-HuntForge f2 固件配方（解密管线）与 cve_db 直达层的移植。离线可跑：
-无网络、无 LLM、无 bash 依赖（纯函数 + kb 文件 + 迷你 YAML 读取器）。
+离线可跑：无网络、无 LLM、无 bash 依赖（纯函数 + kb 文件 + 迷你 YAML 读取器）。
 """
 from __future__ import annotations
 
@@ -161,8 +160,8 @@ class TestMiniYaml(unittest.TestCase):
         self.assertEqual(doc[0]["patterns"], ["a", "b", "c"])
 
     def test_real_db_parses(self):
-        """仓库自带 kb/huntforge/cve_db.yaml 全量过一遍迷你读取器。"""
-        path = os.path.join(ROOT, "kb", "huntforge", "cve_db.yaml")
+        """仓库自带 kb/cve_db/cve_db.yaml 全量过一遍迷你读取器。"""
+        path = os.path.join(ROOT, "kb", "cve_db", "cve_db.yaml")
         with open(path, encoding="utf-8") as fh:
             doc = _mini_yaml_cves(fh.read())
         self.assertGreater(len(doc), 50)
@@ -177,8 +176,8 @@ class TestCveMatch(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.mkdtemp(prefix="tsec-cve-")
         self.kb = tempfile.mkdtemp(prefix="tsec-kb-")
-        os.makedirs(os.path.join(self.kb, "huntforge"))
-        with open(os.path.join(self.kb, "huntforge", "cve_db.yaml"), "w",
+        os.makedirs(os.path.join(self.kb, "cve_db"))
+        with open(os.path.join(self.kb, "cve_db", "cve_db.yaml"), "w",
                   encoding="utf-8") as fh:
             fh.write(_MINI_YAML)
         self._prev_kb = os.environ.get("AGENT_KB_DIR")

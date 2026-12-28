@@ -201,7 +201,7 @@ class ChainNudge(unittest.TestCase):
             ex.shutdown_background()
 
 
-# ------------------------------------------- ⑤ ARTEX 细节 4：不许自己宣布测完
+# ------------------------------------------- ⑤ 细节 4：不许自己宣布测完
 class QuietExitGuard(unittest.TestCase):
     """槽位是平台的，不是模型的：预算宽裕且旗子没集齐时，第 2 轮安静不许走人
     （Last call 推退），第 3 轮才放行。判据是 flag_count vs flags_accepted，
@@ -235,7 +235,7 @@ class QuietExitGuard(unittest.TestCase):
             ex.shutdown_background()
 
     def test_flag_accepted_stops_immediately(self):
-        """HuntForge 缺陷 #6 移植：单旗题拿旗即停——不再走安静轮，
+        """缺陷 #6 移植：单旗题拿旗即停——不再走安静轮，
         槽位立刻让给下一题（want_more 的有旗路径由双旗测试覆盖）。"""
         class FlagThenQuiet:
             def __init__(self):
@@ -305,7 +305,7 @@ class QuietExitGuard(unittest.TestCase):
 
 # ------------------------------------------------------------- ⑥ token 记账
 class TokenAccounting(unittest.TestCase):
-    """ARTEX 用 2.7 亿 token 换 89.78 分——token 量必须看得见，且按模型分账。"""
+    """用 2.7 亿 token 换 89.78 分——token 量必须看得见，且按模型分账。"""
 
     def test_usage_accumulates_per_model(self):
         from llm import LLMClient

@@ -41,7 +41,7 @@ log = logging.getLogger("driver")
 CLEANUP_RESERVE_S = 120      # keep this much wall-clock for closing things
 SOLVER_GRACE_S = 120         # watchdog: solver 超出本题 deadline 后的宽限，超过即硬切断
 
-# Auditor 种子协议（Pojun 三视角 protocol 的第三视角）：recovery 二轮时注入，
+# Auditor 种子协议（三视角 protocol 的第三视角）：recovery 二轮时注入，
 # 强制"从三账本里挑一个没试过的向量"而不是从头瞎逛
 AUDITOR_NOTE = (
     "AUDITOR PROTOCOL (second life): the previous attempt on this challenge "
@@ -54,11 +54,11 @@ AUDITOR_NOTE = (
     "auth-bypass variants) instead of starting over from scratch."
 )
 
-# 驾驶舱角色池（ARTEX 8 专家移植——planner 派 intent，我们派专家）。
+# 驾驶舱角色池（8 专家移植——planner 派 intent，我们派专家）。
 # 每角色 = 问题域 + 问题陈述 + 指纹信号。_select_roles 按题打分取 top-n：
 # 基线 inject-data/access-auth 恒近顶（兼容旧三路线默认），信号命中把
 # 专家顶上来——"8 位专家角色协作，覆盖信息收集、渗透测试、代码审计到
-# 内网横向的全链路"的 CTF 化简版（借鉴不照抄：ARTEX 是 planner-worker，
+# 内网横向的全链路"的 CTF 化简版（借鉴不照抄：是 planner-worker，
 # 我们是主 solver 先行 + 指纹选专家 fan-out）。
 _ROLE_POOL = (
     {"category": "recon-sweep",
@@ -112,7 +112,7 @@ _ROLE_POOL = (
 
 def _select_roles(ch, addrs, probe_note: str, notes_text: str,
                   landed_flags: list, n: int) -> list:
-    """角色池指纹选角（ARTEX planner 派 intent → 我们派专家）。
+    """角色池指纹选角（planner 派 intent → 我们派专家）。
 
     确定性、零 LLM：题面/探针/账本里的信号命中把专家顶上来；基线
     inject-data/access-auth 恒近顶（无信号时与旧三路线默认兼容）。
@@ -158,7 +158,7 @@ _VAULT_LINE_RE = re.compile(
 
 
 def _flag_case_variants(flag: str) -> list:
-    """HuntForge 移植·大小写回退：提交判错后自动尝试的 flag 形态。
+    """移植·大小写回退：提交判错后自动尝试的 flag 形态。
 
     顺序即优先级：①前缀大小写翻转（flag{↔FLAG{}，他们实盘失败提交的主要
     形态）②整体 swapcase。去重、去自身，最多 2 个——答错零成本，但别喷成
@@ -210,7 +210,7 @@ class Driver:
         self._vault: dict = {}
         # flag 形态学习器：本场已收 flag 样本，供后续题生成候选时对齐形态
         self._accepted_flags: list = []
-        # 大小写变体已试记录（code, variant）：HuntForge 移植——提交判错
+        # 大小写变体已试记录（code, variant）：移植——提交判错
         # 自动回退 flag{↔FLAG{} 形态，每形态每旗只试一次，防止回环
         self._variant_tried: set = set()
         # 天胡扫射计数（hail-mary 自动提交次数，进 summary 供判读）
@@ -220,7 +220,7 @@ class Driver:
         self._queue: list = []
         self._attempted: set = set()
         self._pass_n = 0   # 多轮扫尾计数器（0 = 首攻；run 74815 后新增）
-        # --- HuntForge 容器纪律移植（全部经 _lock 保护）---
+        # --- 容器纪律移植（全部经 _lock 保护）---
         self._attempts: dict = {}    # code -> solver 次数（主+recovery），同题硬上限
         self._capped: set = set()    # 已上报封顶的 code（事件只记一次）
         self._spent: dict = {}       # code -> 累计 solver 墙钟，失速看门狗
@@ -345,7 +345,7 @@ class Driver:
                         self._accepted_flags.append(flag)
                         del self._accepted_flags[:-12]
                 return verdict
-            # HuntForge 移植·大小写回退：他们实盘"失败提交多为大小写变体"
+            # 移植·大小写回退：他们实盘"失败提交多为大小写变体"
             # （flag{↔FLAG{}），且答错零成本——判错就自动换形态再交，
             # 每 (code, variant) 只试一次防回环。run 75495 的喷子失败里
             # 若藏着几发"形状对了大小写错"的，这里就捞回来了。
@@ -559,7 +559,7 @@ class Driver:
             if envf and "=" in envf and "404" not in envf[:60]:
                 parts.append("## .env leaked\n" + _clip(envf, 200))
         elif port:
-            # HuntForge 缺陷 #15：非 HTTP 端口 = 协议题——4 发 curl 打在一个
+            # 缺陷 #15：非 HTTP 端口 = 协议题——4 发 curl 打在一个
             # 不回 HTTP 的服务上全是超时白烧（他们 f1 题每轮 ~60s）。
             # 改成一次 banner 抓取，并直接告诉 solver 用 tcp 工具。
             note = (f"## Port {port} is NOT HTTP — protocol challenge. "
@@ -591,7 +591,7 @@ class Driver:
             return ""
 
     def _archive_skill(self, code: str, outcome: dict) -> None:
-        """解出的题蒸馏成 digest 供后续题借鉴（HuntForge 经验归档移植）。
+        """解出的题蒸馏成 digest 供后续题借鉴（经验归档移植）。
 
         只保留 notes_<code>.md 里 FACTS/ASSETS/TRIED/FLAG 小节，40 行封顶，
         新->旧、总量上限 8——知识是方法论不是答案：后续题借鉴的是
@@ -686,7 +686,7 @@ class Driver:
         probe_note = ""
         if addrs:
             # 挑 HTTP 地址再探：双容器/协议题的 addrs[0] 可能是非 HTTP 端口
-            # （EchoDeck:1337）——http 探它只剩错误文本（HuntForge #15 同族）。
+            # （EchoDeck:1337）——http 探它只剩错误文本（#15 同族）。
             # 依次试，取第一个有真实 HTTP 应答的；全错就用第一个的结论。
             probe_addr = addrs[0]
             head = "(empty)"
@@ -735,7 +735,7 @@ class Driver:
         mem = self._memory_text(code)
         if mem:
             knowledge += "\n\n" + mem
-        # 经验归档（HuntForge 移植）：已解题的蒸馏 digest 注入最近两条——
+        # 经验归档（移植）：已解题的蒸馏 digest 注入最近两条——
         # 后面的题站在前面的肩膀上
         with self._lock:
             skills = list(self._skills[:2])
@@ -883,7 +883,7 @@ class Driver:
                         else:
                             # recovery = auditor 第二生命：升级模型（AGENT_ESCALATE_MODEL，
                             # 配置则优先于回退链）+ 更高温度换攻击多样性 + auditor 种子
-                            # 协议强制"挑一个 TRIED 之外的向量"（Pojun 三视角/三通道借鉴）
+                            # 协议强制"挑一个 TRIED 之外的向量"（三视角/三通道借鉴）
                             solver2 = Solver(self.llm, self.executor, code,
                                              hint_provider=_fetch_hint if adaptive else None,
                                              temperature=0.7,
@@ -908,8 +908,8 @@ class Driver:
             except BenchError as e:
                 self.log_event("restart_failed", code=code, error=str(e))
 
-        # 经验归档：解出即蒸馏三账本为可复用 digest（HuntForge
-        # "成功解题自动归档经验 skill" 移植；内存态，上限 8 条）
+        # 经验归档：解出即蒸馏三账本为可复用 digest
+        # （"成功解题自动归档经验"移植；内存态，上限 8 条）
         if outcome["status"] == "solved":
             self._archive_skill(code, outcome)
 
@@ -935,7 +935,7 @@ class Driver:
     def _cockpit_fanout(self, ch, code: str, addrs: list, knowledge: str,
                         notes_text: str, probe_note: str, outcome: dict,
                         budget_s: float) -> None:
-        """驾驶舱委派（HuntForge 模式 A 移植 + ARTEX 角色池选角）。
+        """驾驶舱委派（模式 A 移植 + 角色池选角）。
 
         前提（调用方已满足）：主 solver 打满本次预算没拿旗 / 靶场已重启
         并重探 / 预算有剩。路线并行打同一容器（共享 session cwd + 共享
@@ -950,7 +950,7 @@ class Driver:
         # 并行语义：墙钟 ≈ 单路预算（路线同时跑），不逐路累加
         route_budget = max(60.0, min(budget_s, 420.0))
         steps = max(20, self.cfg.max_steps_per_challenge // 2)
-        # 角色池指纹选角（ARTEX planner 派专家）：题面/探针/账本信号决定
+        # 角色池指纹选角（planner 派专家）：题面/探针/账本信号决定
         # 上哪几位专家；无信号时与旧三路线默认兼容（inject-data + access-auth）
         specs = _select_roles(ch, addrs, probe_note, notes_text,
                               outcome.get("flags") or [], n)
@@ -1054,7 +1054,7 @@ class Driver:
                 print(f"[preflight] llm=OK reply={reply!r} "
                       f"model={getattr(self.llm, 'last_model', '?')}", flush=True)
             except LLMAuthError as e:
-                # HuntForge 缺陷 #9：fail-closed——密钥被拒不会越跑越好，
+                # 缺陷 #9：fail-closed——密钥被拒不会越跑越好，
                 # 别用 460 分钟把 50 道题全部空转关闭（auth 在 chat() 里
                 # 零重试直接上抛，这里接住就是全链判死）。
                 self.log_event("llm_preflight", ok=False, error=str(e)[:200])
@@ -1201,7 +1201,7 @@ class Driver:
                     ch = self._queue.pop(0)
                     if ch.unique_code in self._attempted:
                         continue
-                    # 同题尝试硬上限（HuntForge 容器纪律）：封顶即让位，
+                    # 同题尝试硬上限（容器纪律）：封顶即让位，
                     # 预算留给还没碰过的题；事件只记一次
                     if (self._attempts.get(ch.unique_code, 0)
                             >= self.cfg.max_attempts_per_challenge):
@@ -1357,7 +1357,7 @@ class Driver:
         requeue = [c for c in fresh if self._eligible_for_requeue(c)]
         stall_line = self.cfg.stall_fraction * self.cfg.total_minutes * 60
         requeue.sort(key=lambda c: (
-            # 失速看门狗（HuntForge 移植）：吃掉预算份额的题排最后——
+            # 失速看门狗（移植）：吃掉预算份额的题排最后——
             # 不杀，预算有剩仍会打到；只是不再优先
             1 if self._spent.get(c.unique_code, 0.0) >= stall_line else 0,
             0 if c.unique_code in self.results else 1,

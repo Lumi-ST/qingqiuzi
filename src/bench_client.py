@@ -1,4 +1,4 @@
-"""TSecBench platform HTTP client — stdlib only, retry-aware.
+"""platform HTTP client — stdlib only, retry-aware.
 
 Implements the 5 documented endpoints under /openapi/v1/challenges:
   GET  /challenges          list challenges + progress
@@ -171,7 +171,7 @@ class TSecClient:
         headers = {
             "BENCHMARK_TOKEN": self.token,
             "Accept": "application/json",
-            "User-Agent": "tsecbench-agent/0.1",
+            "User-Agent": "qingqiuzi/0.2",
         }
         if data is not None:
             headers["Content-Type"] = "application/json"

@@ -1,8 +1,7 @@
-"""驾驶舱模式（HuntForge 模式 A 移植）：路线 fan-out + 契约 JSON。
+"""路线 fan-out 模式：并行路线 + 契约 JSON。
 
-run 75495 实证：单向量恋战（Galehouse 17 败 / Kilnhouse 12 败零解）、
-中场 94 分钟干旱。驾驶舱在主 solver 打满预算后委派 ≤3 条并行路线打
-同一容器扩搜索面；路线共享 notes 账本，lead 统一 submit/close。
+主 solver 打满预算未拿旗时，委派 ≤3 条并行路线打同一容器扩搜索面；
+路线共享 notes 账本，lead 统一 submit/close。
 """
 from __future__ import annotations
 
@@ -110,7 +109,7 @@ class TestCockpitFanout(unittest.TestCase):
         routes = res.get("routes") or []
         self.assertEqual(len(routes), 2)
         for contract in routes:
-            # 契约 JSON 五键齐全（HuntForge 模式 A 契约）
+            # 契约 JSON 五键齐全（模式 A 契约）
             for key in ("category", "question", "summary",
                         "artifactPaths", "expectedOutput"):
                 self.assertIn(key, contract)
@@ -181,7 +180,7 @@ class TestCockpitFanout(unittest.TestCase):
 
 
 class TestRolePool(unittest.TestCase):
-    """角色池指纹选角（ARTEX 8 专家移植）：确定性、零 LLM、可复现。"""
+    """角色池指纹选角（8 专家移植）：确定性、零 LLM、可复现。"""
 
     def _sel(self, desc="", addrs=None, probe="", notes="", flags=None, n=2):
         from driver import _select_roles

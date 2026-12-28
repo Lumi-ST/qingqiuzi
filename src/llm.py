@@ -1,8 +1,7 @@
 """OpenAI-compatible chat client with model fallback chain — stdlib only.
 
-Works with DashScope compatible-mode (Qwen), and any other OpenAI-style
-endpoint. Retries per model on 429/5xx/timeouts, then falls through to the
-next model in the chain.
+Works with any OpenAI-compatible endpoint. Retries per model on
+429/5xx/timeouts, then falls through to the next model in the chain.
 """
 from __future__ import annotations
 
@@ -91,7 +90,7 @@ class LLMClient:
         # 最近一次成功应答的模型名（preflight/summary 判读用：
         # 主炮换没换、回退链实际落在谁身上，stdout 直接可见）
         self.last_model = ""
-        # Token 记账（ARTEX 文章教训：token 量本身就是评审维度——
+        # Token 记账（文章教训：token 量本身就是评审维度——
         # 2.7 亿 token 换 89.78 分。没有这个数，"每题烧多少 token 换几分"
         # 永远只能猜）。按模型分账：flash 主炮 vs max 升级各烧多少一目了然。
         self.tokens_in = 0
@@ -121,7 +120,7 @@ class LLMClient:
              model: str = "") -> dict:
         """Return the assistant message dict: {role, content, tool_calls?}.
 
-        model: 单次调用的升级覆盖（Pojun 多通道轮询的 CTF 化简版）——非空时
+        model: 单次调用的升级覆盖（多通道轮询的 CTF 化简版）——非空时
         该模型插到回退链最前优先尝试，配置链整体仍作为兜底。
         """
         if not self.models:
@@ -232,7 +231,7 @@ class LLMClient:
             self.truncated += 1
             log.warning("model=%s response TRUNCATED (finish_reason=length); "
                         "tool call may be cut off mid-JSON", model)
-            # HuntForge 缺陷 #11：推理模型把 max_tokens 耗在 reasoning 上，
+            # 缺陷 #11：推理模型把 max_tokens 耗在 reasoning 上，
             # tool call 被拦腰切断（他们实测约 1/3 概率）。翻倍自动重试一次。
             if not _doubled and max_tokens < 16384:
                 return self._chat_once(model, messages, tools, temperature,
