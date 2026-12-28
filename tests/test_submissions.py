@@ -607,5 +607,118 @@ class TestGlobalStopCheck(unittest.TestCase):
             ex.shutdown_background()
 
 
+# ------------------------------------------------- 专家 review 三·recon 三连
+class _ReconStub:
+    """_auto_recon 的替身：记录 curl/tcp/cve_match 调用，按主机回放响应。
+    https_only 里的主机只有 https:// 探针才回 HTTP（验证 scheme 回退）。"""
+
+    def __init__(self, workdir, https_only=()):
+        self.workdir = workdir
+        self.https_only = tuple(https_only)
+        self.shell_calls: list = []
+        self.tcp_calls: list = []
+        self.cve_calls: list = []
+
+    def shell(self, command, timeout=None, background=False, session=""):
+        self.shell_calls.append(command)
+        if "-D -" in command:                       # 头探针
+            if "https://" in command:
+                return "HTTP/1.1 200 OK\r\nServer: nginx\r\nX-App: demo\r\n"
+            if any(h in command for h in self.https_only):
+                return ""                           # 只有 https 才应答的主机
+            return "HTTP/1.1 200 OK\r\nServer: apache\r\nX-App: demo\r\n"
+        if "head -c 500" in command:
+            return "<html>body-marker</html>"
+        return ""
+
+    def tcp(self, host, port, payload="", **kw):
+        self.tcp_calls.append((host, port))
+        return ""
+
+    def cve_match(self, text, limit=5):
+        self.cve_calls.append(text)
+        return "### CVE-2021-9999 | demo | high | hit: nginx\nattack: pwn it"
+
+    def shutdown_background(self):
+        pass
+
+
+class TestReconTrio(unittest.TestCase):
+    """专家 review（二轮）三·recon 三连：遍历全部地址、scheme 保留 +
+    https 回退、curl -k、cve_match 自动喂、recon_<code>.md 落盘复用。"""
+
+    _ENV_KEYS = ["BENCHMARK_BASE_URL", "BENCHMARK_TOKEN", "AGENT_API_KEY",
+                 "AGENT_WORKDIR", "AGENT_STATE_DIR", "AGENT_TOTAL_MINUTES",
+                 "AGENT_PARALLEL", "AGENT_LLM_PREFLIGHT"]
+
+    def _driver(self):
+        tmp = tempfile.mkdtemp(prefix="tsec-recon3-")
+        work = os.path.join(tmp, "work")
+        os.makedirs(work, exist_ok=True)
+        os.environ.update({
+            "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
+            "BENCHMARK_TOKEN": "test-token",
+            "AGENT_API_KEY": "test-key",
+            "AGENT_WORKDIR": work,
+            "AGENT_STATE_DIR": os.path.join(tmp, "state"),
+            "AGENT_TOTAL_MINUTES": "10",
+            "AGENT_PARALLEL": "1",
+            "AGENT_LLM_PREFLIGHT": "0",
+        })
+        return Driver(Config.from_env(), llm=None), work
+
+    def _clean(self):
+        for k in self._ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def test_multiaddr_scheme_ck_and_cve_autofeed(self):
+        drv, work = self._driver()
+        stub = _ReconStub(work, https_only=("tlsonly-host",))
+        drv.executor = stub
+        try:
+            # 两个地址：普通 HTTP 主机 + 只有 https 应答的裸主机
+            out = drv._auto_recon(["plain-host:8080", "tlsonly-host:8443"])
+            # ① 遍历全部地址：两个主机都被探到（旧码只探 addrs[0]）
+            self.assertTrue(any("plain-host:8080" in c for c in stub.shell_calls))
+            self.assertTrue(any("tlsonly-host:8443" in c for c in stub.shell_calls))
+            # ② https 回退：tlsonly 的后续请求落在 https:// 上（旧码写死 http://）
+            self.assertTrue(any("https://tlsonly-host:8443" in c
+                                for c in stub.shell_calls))
+            # ③ curl -k：每条 curl 的旗标簇都带 k（自签证书不再整段失败；
+            #    -k 常与 -s/-S 簇写为 -sk/-sSk，故查含 k 的旗标 token）
+            curls = [c for c in stub.shell_calls if c.startswith("curl")]
+            self.assertTrue(curls)
+            self.assertTrue(all(any(t.startswith("-") and "k" in t
+                                    for t in c.split()) for c in curls), curls)
+            # ④ cve_match 自动喂 + 注入（旧码要模型自己想起调）
+            self.assertTrue(stub.cve_calls)
+            self.assertIn("CVE fingerprint matches", out)
+            self.assertIn("CVE-2021-9999", out)
+            # 多地址时段落带地址标签，便于模型区分双容器
+            self.assertIn("[plain-host:8080]", out)
+            self.assertIn("[tlsonly-host:8443]", out)
+        finally:
+            self._clean()
+
+    def test_recon_written_and_reused(self):
+        drv, work = self._driver()
+        stub = _ReconStub(work)
+        drv.executor = stub
+        try:
+            out1 = drv._auto_recon(["plain-host:8080"], "cX")
+            path = os.path.join(work, "recon_cX.md")
+            self.assertTrue(os.path.isfile(path))            # 落盘
+            # newline="" 与驱动一致：复用要字节保真（\r\n 不被归一成 \n）
+            with open(path, encoding="utf-8", newline="") as fh:
+                self.assertEqual(fh.read(), out1)
+            n_after_first = len(stub.shell_calls)
+            out2 = drv._auto_recon(["plain-host:8080"], "cX")
+            self.assertEqual(out2, out1)                     # 复用同一份
+            # 第二次没再发任何 shell（缓存命中）——后续趟/重排不重烧墙钟
+            self.assertEqual(len(stub.shell_calls), n_after_first)
+        finally:
+            self._clean()
+
+
 if __name__ == "__main__":
     unittest.main()

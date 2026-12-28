@@ -512,20 +512,29 @@ class Driver:
         return False
 
     # ------------------------------------------------------- recon / notes
-    def _auto_recon(self, addrs: list) -> str:
+    def _auto_recon(self, addrs: list, code: str = "") -> str:
         """确定性预侦察：harness 替模型跑掉最 boring 的前几步
         （HTTP 头/正文、robots.txt、.git 泄露、.env 泄露、nmap top-50），
         把事实注入 solver——弱模型不再浪费 3-5 步重新发现"目标是什么"。
+
+        专家 review（二轮）三·recon 三连：
+          - 遍历全部地址（双容器/多端口不再只盯 addrs[0]）；
+          - 保留地址自带 scheme，裸地址 http 无应答时回退 https；
+          - curl 带 -k（自签证书不再整段失败）；
+          - 侦察事实自动喂 cve_match（指纹直达，零 LLM 成本）；
+          - 落盘 recon_<code>.md，后续趟/重排直接复用。
         全部 try/except 包裹：任何一步失败都不拖垮 solve。"""
         if not addrs:
             return ""
-        addr = addrs[0]
-        rest = addr.split("://")[-1]
-        host = rest.split("/")[0]
-        port = ""
-        if ":" in host:
-            host, port = host.rsplit(":", 1)
-        base = f"http://{host}" + (f":{port}" if port else "")
+        if code:
+            cache = os.path.join(self.executor.workdir, f"recon_{code}.md")
+            try:
+                with open(cache, encoding="utf-8", newline="") as fh:
+                    cached = fh.read()
+                if cached.strip():
+                    return cached
+            except OSError:
+                pass
 
         def _run(cmd: str, timeout: int) -> str:
             try:
@@ -544,63 +553,106 @@ class Driver:
                 return ""
 
         parts: list[str] = []
-        headers = _run(f"curl -sS -m 8 -D - -o /dev/null {base}/", 12)
-        is_http = headers.lstrip().startswith("HTTP/")
-        banner = ""
-        if port and not is_http:
-            # 非 HTTP 迹象：一次 tcp 探针两用——curl 缺席/shell 不可用时定
-            # HTTP 性（服务回 "HTTP/..." 哪怕 4xx/5xx = 会说 HTTP）；真协议题
-            # 则顺手把 banner 抓了，下面 NOT HTTP 分支直接复用不重发。
-            # 探针发规整请求行（未知方法）：HTTP 服务回带状态行的 501；
-            # 裸 "HELP" 会被 http.server 当 HTTP/0.9 只回正文（3.14 实测）。
+        facts: list[str] = []            # 喂 cve_match 的原始事实
+        seen_hosts: list[str] = []
+        for addr in addrs:
+            if "://" in addr:
+                scheme, rest = addr.split("://", 1)
+            else:
+                scheme, rest = "", addr
+            hostport = rest.split("/")[0]
+            host, port = hostport, ""
+            if ":" in hostport:
+                host, port = hostport.rsplit(":", 1)
+            if host not in seen_hosts:
+                seen_hosts.append(host)
+            # 候选 scheme：显式优先；裸地址先 http，无 HTTP 应答回退 https
+            schemes = [scheme] if scheme else ["http", "https"]
+            headers, is_http, used = "", False, (scheme or "http")
+            for s in schemes:
+                base0 = f"{s}://{host}" + (f":{port}" if port else "")
+                h = _run(f"curl -sSk -m 8 -D - -o /dev/null {base0}/", 12)
+                if h.lstrip().startswith("HTTP/"):
+                    headers, is_http, used = h, True, s
+                    break
+            base = f"{used}://{host}" + (f":{port}" if port else "")
+            tag = f" [{addr}]" if len(addrs) > 1 else ""
+            banner = ""
+            if not is_http and port:
+                # 非 HTTP 迹象：一次 tcp 探针两用——curl 缺席/shell 不可用时定
+                # HTTP 性（服务回 "HTTP/..." 哪怕 4xx/5xx = 会说 HTTP）；真协议题
+                # 则顺手把 banner 抓了，下面 NOT HTTP 分支直接复用不重发。
+                try:
+                    banner = self.executor.tcp(host, int(port),
+                                               "HELP / HTTP/1.0\r\n\r\n",
+                                               timeout=5, session="__recon__")
+                    m0 = re.search(r"--- text ---\n(.*?)\n--- hex ---",
+                                   banner or "", re.S)
+                    first = (m0.group(1) if m0 else (banner or "")).lstrip()
+                    if first.startswith("HTTP/"):
+                        is_http, headers = True, first
+                except Exception:  # noqa: BLE001
+                    banner = ""
+            if is_http:
+                facts.append(headers)
+                parts.append("## HTTP response headers" + tag + "\n"
+                             + _clip(headers, 500))
+                body = _run(f"curl -sk -m 8 {base}/ | head -c 500", 12)
+                if body:
+                    facts.append(body)
+                    parts.append("## Body head" + tag + "\n" + _clip(body, 400))
+                robots = _run(f"curl -sk -m 6 {base}/robots.txt | head -c 250", 10)
+                if robots and "404" not in robots[:80]:
+                    parts.append("## robots.txt" + tag + "\n" + _clip(robots, 250))
+                gitchk = _run(f"curl -sk -m 6 {base}/.git/HEAD | head -c 120", 10)
+                if gitchk and "ref:" in gitchk:
+                    parts.append("## .git EXPOSED (dump it: git-dumper or manual)"
+                                 + tag + "\n" + _clip(gitchk, 120))
+                envf = _run(f"curl -sk -m 6 {base}/.env | head -c 200", 10)
+                if envf and "=" in envf and "404" not in envf[:60]:
+                    parts.append("## .env leaked" + tag + "\n" + _clip(envf, 200))
+            elif port:
+                # 缺陷 #15：非 HTTP 端口 = 协议题——curl 白烧，一次 banner
+                # 抓取 + 直接指路 tcp 工具。
+                note = (f"## Port {port} is NOT HTTP — protocol challenge. "
+                        f"Use the tcp tool (same session stays connected): "
+                        f"send empty/HELP first, read the banner, then probe "
+                        f"commands turn by turn.\n")
+                m = re.search(r"--- text ---\n(.*?)\n--- hex ---",
+                              banner or "", re.S)
+                grab = (m.group(1).strip() if m else "")
+                if grab:
+                    note += "Banner: " + _clip(grab, 400)
+                parts.append(note + tag)
+        # 自动喂 cve_match：侦察事实直达指纹层（零 LLM 成本）
+        if facts:
             try:
-                banner = self.executor.tcp(host, int(port),
-                                           "HELP / HTTP/1.0\r\n\r\n",
-                                           timeout=5, session="__recon__")
-                m0 = re.search(r"--- text ---\n(.*?)\n--- hex ---",
-                               banner or "", re.S)
-                first = (m0.group(1) if m0 else (banner or "")).lstrip()
-                if first.startswith("HTTP/"):
-                    is_http, headers = True, first
+                hit = self.executor.cve_match("\n".join(facts), limit=3)
+                if (hit and "no CVE fingerprint hit" not in hit
+                        and "unavailable" not in hit):
+                    parts.append("## CVE fingerprint matches (auto-fed)\n"
+                                 + _clip(hit, 900))
             except Exception:  # noqa: BLE001
-                banner = ""
-        if is_http:
-            parts.append("## HTTP response headers\n" + _clip(headers, 500))
-            body = _run(f"curl -sS -m 8 {base}/ | head -c 500", 12)
-            if body:
-                parts.append("## Body head\n" + _clip(body, 400))
-            robots = _run(f"curl -sS -m 6 {base}/robots.txt | head -c 250", 10)
-            if robots and "404" not in robots[:80]:
-                parts.append("## robots.txt\n" + _clip(robots, 250))
-            gitchk = _run(f"curl -sS -m 6 {base}/.git/HEAD | head -c 120", 10)
-            if gitchk and "ref:" in gitchk:
-                parts.append("## .git EXPOSED (dump it: git-dumper or manual)\n"
-                             + _clip(gitchk, 120))
-            envf = _run(f"curl -sS -m 6 {base}/.env | head -c 200", 10)
-            if envf and "=" in envf and "404" not in envf[:60]:
-                parts.append("## .env leaked\n" + _clip(envf, 200))
-        elif port:
-            # 缺陷 #15：非 HTTP 端口 = 协议题——4 发 curl 打在一个
-            # 不回 HTTP 的服务上全是超时白烧（他们 f1 题每轮 ~60s）。
-            # 改成一次 banner 抓取，并直接告诉 solver 用 tcp 工具。
-            note = (f"## Port {port} is NOT HTTP — protocol challenge. "
-                    f"Use the tcp tool (same session stays connected): "
-                    f"send empty/HELP first, read the banner, then probe "
-                    f"commands turn by turn.\n")
-            m = re.search(r"--- text ---\n(.*?)\n--- hex ---",
-                          banner or "", re.S)
-            grab = (m.group(1).strip() if m else "")
-            if grab:
-                note += "Banner: " + _clip(grab, 400)
-            parts.append(note)
+                pass
+        # nmap：每个唯一主机扫一次 top-50
         if shutil.which("nmap"):
-            scan = _run(f"nmap -sT -Pn -T4 --top-ports 50 {host}", 40)
-            if scan:
-                open_lines = [l for l in scan.splitlines()
-                              if "/tcp" in l and "open" in l]
-                parts.append("## nmap top-50 open ports\n"
-                             + ("\n".join(open_lines) or "(none found)"))
-        return "\n\n".join(parts)
+            for h in seen_hosts:
+                scan = _run(f"nmap -sT -Pn -T4 --top-ports 50 {h}", 40)
+                if scan:
+                    open_lines = [l for l in scan.splitlines()
+                                  if "/tcp" in l and "open" in l]
+                    parts.append(f"## nmap top-50 open ports ({h})\n"
+                                 + ("\n".join(open_lines) or "(none found)"))
+        text = "\n\n".join(parts)
+        if code and text:
+            try:
+                with open(os.path.join(self.executor.workdir,
+                                       f"recon_{code}.md"), "w",
+                          encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+            except OSError:
+                pass
+        return text
 
     def _notes_text(self, code: str) -> str:
         """读取 solver 留下的跨尝试笔记（截断防 prompt 爆炸）。
@@ -752,7 +804,8 @@ class Driver:
                                error=str(e)[:120])
 
         # harness 预侦察：把 boring 的前几步跑掉，事实直接喂给模型
-        recon = self._auto_recon(addrs) if addrs else ""
+        # （传 code -> 落盘 recon_<code>.md，后续趟复用，见 _auto_recon）
+        recon = self._auto_recon(addrs, code) if addrs else ""
         if recon:
             self.log_event("auto_recon", code=code, chars=len(recon))
 
