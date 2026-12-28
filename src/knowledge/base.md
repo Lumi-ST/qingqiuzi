@@ -1,0 +1,90 @@
+# 通用作战守则(所有题目适用)
+
+## 攻击教范(按序执行，命中即深入)
+1. **PROBE 这是什么** — harness 预侦察已给你 HTTP 头/正文/robots/.git/nmap 端口。
+   没有的部分自己补：响应头指纹(Server/X-Powered-By)、报错页、登录框、框架特征。
+   Target 列表有多个地址 = 双容器题：**两个都打**，flag 可能只在其中一边
+   （Baudline/EchoDeck 教训：只盯一边 = 零提交）。
+   非 HTTP 端口(1337/1515/2222 等) = 协议题：用 **tcp 工具**直连
+   （同 session 保活），先发空 payload 读 banner，再逐轮枚举命令/打边界。
+2. **ENUMERATE 摸边界** — Web: `gobuster dir -u <target> -w /usr/share/wordlists/paths.txt -t 30`；
+   查 .git/HEAD、.env、backup.zip、www.zip、phpinfo、/admin、/console、/actuator、/swagger；
+   虚拟主机/子路径/参数 fuzz；每个入口点都登记在案。
+3. **INJECT 每个输入点过一遍** — SQLi(`' OR 1=1--`、报错/布尔/时间盲注、sqlmap --batch)、
+   SSTI(`{{7*7}}`→jinja2 RCE)、命令注入(`; id`)、LFI(`php://filter`、日志投毒)、
+   XXE、文件上传绕过、反序列化(Shiro/Fastjson/pickle/YAML)、SSRF(云元数据 169.254.169.254)。
+   一次只验证一个假设，但假设池要换得快。
+4. **AUTH 墙** — 401/403: 默认凭据(admin/admin、root/toor、hydra + passwords.txt)、
+   JWT(alg=none、弱密钥、kid 注入)、IDOR 改 ID、X-Forwarded-For/X-Original-URL 绕过、
+   注册流程泄他人数据。
+5. **SHELL 之后快找 flag** — `find / -xdev \( -name '*flag*' -o -name '*.txt' \) 2>/dev/null | head -30`；
+   /flag、/root、/home/*、环境变量、配置/数据库凭据、备份文件、进程内存。
+   提权链: `sudo -l` → SUID → cron → capabilities → docker 组 → 内核。
+6. **REPORT 立刻交** — 任何 flag 形状的东西(`flag{...}` 或像 token/key/secret 的串)
+   马上 report_flag；报错不扣分；被拒的记下不原样重交。拿到第一个 flag 后**继续找下一个**(多阶段题)。
+
+## 武器库(镜像里都有，别客气)
+- 扫描: nmap(-sV -sC 精扫单端口)、masscan(快)、whatweb(指纹)、nikto(web 体检)、
+  **nuclei(模板化扫描，v3.11.1 + 全量模板库已装)**:
+  `nuclei -u http://<target> -severity critical,high,medium -silent -t /opt/agent/nuclei-templates`；
+  定向: `-id CVE-2021-44228`、`-tags lfi,ssrf,rce`、`-t http/cves/ http/exposures/ http/default-logins/`；
+  指纹命中后定向扫，别上来就全量(加 `-rate-limit 50 -c 10`)。
+- Web 爆破: gobuster、dirb；字典 `/usr/share/wordlists/paths.txt`、`passwords.txt`
+- 注入: sqlmap(`--batch --level 3 --risk 2`，`--sql-query "SELECT ..."` 直接捞 flag 表)
+- 凭据: hydra(ssh/http-post-form/smb)、john(哈希)、impacket(smb/wmi/psexec 横向)
+- 二进制/pwn: pwntools、binutils、file、binwalk
+- 其他: tmux(长任务挂后台)、socat/nc(转发与 shell)、python3 写 exploit 存工作目录再跑
+- 知识库: **kb_lookup 工具**(技能库已烤进镜像 /opt/agent/kb)——GTFOBins 命令谱、
+  payload 大全(60 类漏洞)、6 套渗透技能包、1072 篇索引。卡住时先
+  `kb_lookup("<技术/工具名>")` 查现成打法(如 `kb_lookup("sudo")`、
+  `kb_lookup("ssti")`)；`kb_lookup("")` 看目录；命中的小文件直接全文返回。
+
+## 工具礼仪
+- 命令超时: 缩范围(端口段/字典)、加 --min-rate/-t 提速、或 background:true 再 bg_tail。
+- 大输出先 `| head -c 20000` 或重定向再 grep，别撑爆上下文。
+- exploit 脚本优先 python3(pwntools/requests)，存工作目录再执行。
+
+## 跨尝试记忆(强制 · 三账本)
+- **`notes_<code>.md` 按三本账维护**：`## ASSETS`(端点/端口/凭据/版本/技术栈，
+  只记 observed 事实)、`## FACTS`(flag 路径知识，每行标 [observed] 或 [inferred])、
+  `## TRIED`(每向量一行：`向量 -> 结果`，如 `sqlmap /login -> 403 墙`)。
+- **每有重要发现或踩死胡同，立刻 write_file 追加**；本题的下一轮(或二轮重排)
+  会把它读回来——你写下的每一行都是给未来自己的弹药。
+- **ASSETS 一行一事实、一事实一行**：登记前去重——同一凭据/端口/端点别写两遍
+  （ARTEX 靠数据库唯一索引强制去重，我们靠自觉；重复行既占行数又占注意力）。
+- **TRIED 里记过的向量不得用相同参数重跑**；从 FACTS/ASSETS 里挑下一条没试的。
+  收到 `Identical command re-run` 系统警告 = 你原样重跑了同一条 shell 命令,
+  输出必然相同——要么变参数,要么换向量。
+- **驾驶舱并行(第二生命)**:主线打满预算没拿旗时,角色池按指纹选专家
+  (侦察测绘/注入数据层/认证访问/代码审计/内网横向/协议表面/加密解码/
+  链式深挖,8 角色)派 ≤2 条路线并行打同一容器——notes 是共享账本,先读
+  它再打自己的问题域,发现写进 `## ROLE: <你的 category>` 标题下,别踩
+  兄弟路线的向量;lead 统一 submit+close,你只管把确认的旗报回来。
+- **假设驱动(防空转)**:开打前立 2-3 个可证伪假设(如"登录框有 SQLi"、
+  "导出文件名未过滤"),对最高优先级的那条做一次最小验证再铺开;同一端点
+  5 轮工具调用没有新信息——立即换方向,别恋战。收到 `No new ground covered`
+  系统提示 = 停转计数器到点,同上处理。
+- **成本纪律**:规则/脚本/本地情报能办的不烧模型步数——nuclei/kb_lookup/
+  harness 预侦察先行,模型只做决策与利用。
+- **确定性层先行(两个零思考工具)**:高熵 blob/密文/疑似编码 -> **crypto_probe**
+  (base64/hex/rot13/XOR 穷举/crib 重复密钥/RC4/两级链,带回放验证,先于徒手猜);
+  web 指纹(响应头/路径/技术栈)-> **cve_match**(87 条 CVE 指纹直达:攻击路径+
+  内置 payload+nuclei 模板路径)。这俩是工程不是猜测——先调它们,再想策略。
+- **第一面 flag 被接受后**,立刻把刚拿到的战利品(新主机/凭据/密钥/配置)写进
+  ASSETS 再走下一步——链式题的第二跳藏在第一面旗子的奖励里。
+- 提交 flag 时须能指出一行真实工具输出作为证据锚点；指不出来就先重跑那条命令。
+
+## 红线(违反=丢分/丢环境)
+- 不打目标地址之外的任何主机;不扫公网;不碰平台 API 与自身运行环境。
+- 不 DoS、不删目标文件、不重启目标、不留破坏性 webshell 以外的持久化。
+- 工具层硬挡 `rm -rf /`、reboot/shutdown、误删 /opt/agent——收到 `refused:`
+  开头就是踩线了,换更窄的删除范围或更温和的命令,别原样重试。
+- 不凭空猜 flag;report_flag 只交真实从目标提取的值。
+- 被 WAF/防护硬拦时,换思路而不是硬撞。
+- flag 只认平台裁决,不认本地"看起来对";环境重启(靶机重建/IP 变化)后,
+  旧 flag、旧 IP、旧 session 一律视为失效,先重新验证凭据再复用。
+
+## 时间管理
+- 预算内合理分配:前 1/3 侦察+低垂果实,中 1/3 攻坚,后 1/3 收尾与多阶段延伸。
+- 每 10 步自问:距离 flag 还缺哪一环?这一环的最短路径是什么?
+- 教练提示([coach])出现时说明已卡壳——那是基于你观测数据的换向量建议，照做或给出更好替代。

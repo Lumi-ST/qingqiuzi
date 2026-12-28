@@ -1,0 +1,1372 @@
+"""Driver: the autonomous orchestrator.
+
+Loop:
+  reconcile (GET challenges) -> schedule -> for each challenge:
+    start container -> solve with timebox (flags submitted live via
+    report_flag -> platform verdict) -> close container.
+
+Robustness requirements from the platform docs are implemented here:
+  * retry with backoff on 503/transport errors (start/submit/close are
+    idempotent by design);
+  * reconcile state through `list_challenges` after anomalies;
+  * stop->start cycle to recover a broken range instance;
+  * never associate a container IP with a challenge across stop/start;
+  * watchdog + graceful shutdown (close containers, persist results);
+  * a global wall-clock budget with a reserve for cleanup.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import threading
+import time
+import traceback
+
+from bench_client import (
+    TSecClient, BenchError, TaskNotFound, ChallengeNotFound, InvalidState,
+    DuplicateSubmit, ResourceUnavailable, TransportError,
+)
+from llm import LLMAuthError, LLMClient
+from tools import ToolExecutor
+from agent import Solver, TOOL_SCHEMAS, _clip
+from knowledge import load_knowledge
+from config import Config
+
+log = logging.getLogger("driver")
+
+CLEANUP_RESERVE_S = 120      # keep this much wall-clock for closing things
+SOLVER_GRACE_S = 120         # watchdog: solver 超出本题 deadline 后的宽限，超过即硬切断
+
+# Auditor 种子协议（Pojun 三视角 protocol 的第三视角）：recovery 二轮时注入，
+# 强制"从三账本里挑一个没试过的向量"而不是从头瞎逛
+AUDITOR_NOTE = (
+    "AUDITOR PROTOCOL (second life): the previous attempt on this challenge "
+    "burned its budget without landing every flag. You are the auditor now. "
+    "Read the notes (ASSETS / FACTS / TRIED). Pick the ONE vector that "
+    "appears in FACTS or is implied by ASSETS but is NOT yet in TRIED, "
+    "commit to it, and drive it to a flag. Never repeat a TRIED vector with "
+    "the same parameters. If truly nothing is untried, go one level DEEPER "
+    "on the closest near-miss (bigger wordlist, more threads, raw protocol, "
+    "auth-bypass variants) instead of starting over from scratch."
+)
+
+# 驾驶舱角色池（ARTEX 8 专家移植——planner 派 intent，我们派专家）。
+# 每角色 = 问题域 + 问题陈述 + 指纹信号。_select_roles 按题打分取 top-n：
+# 基线 inject-data/access-auth 恒近顶（兼容旧三路线默认），信号命中把
+# 专家顶上来——"8 位专家角色协作，覆盖信息收集、渗透测试、代码审计到
+# 内网横向的全链路"的 CTF 化简版（借鉴不照抄：ARTEX 是 planner-worker，
+# 我们是主 solver 先行 + 指纹选专家 fan-out）。
+_ROLE_POOL = (
+    {"category": "recon-sweep",
+     "question": ("Deep recon: full port sweep (top-1000 first), service banners, "
+                  "directory bruteforce (dirb/ffuf wordlists), virtual-host and "
+                  "version fingerprints. Map the target before digging — an "
+                  "unmapped port hides flags more often than a weak payload."),
+     "signals": r"(?i)(port scan|nmap|unknown service|failed|down|timeout|端口|扫描)"},
+    {"category": "inject-data",
+     "question": ("Injection & data layer: SQLi/NoSQLi/command injection/decode "
+                  "chains — run every input point once; if a DB is reachable, dump "
+                  "the flag table (sqlmap --sql-query / UNION column enumeration "
+                  "first)."),
+     "signals": r"(?i)(inject|sql|database|query|login form|search|upload|参数|注入)"},
+    {"category": "access-auth",
+     "question": ("Auth & access control: login bypass / default creds / session "
+                  "forgery / unauthenticated endpoints / IDOR — enumerate who can "
+                  "reach what, and what the auth layer hides."),
+     "signals": r"(?i)(login|auth|admin|session|token|password|user|role|权限|登录)"},
+    {"category": "source-audit",
+     "question": ("Code audit: find and read the source — .git/config, *.bak, "
+                  "~ files, *.php/*.py/*.js, robots.txt, comments, config dumps. "
+                  "Audit for hardcoded secrets, debug flags, logic flaws, hidden "
+                  "routes; kb_lookup the audit skills."),
+     "signals": r"(?i)(source|\.git|repo|code|php|python|\.bak|源码|代码|审计|review)"},
+    {"category": "lateral-pivot",
+     "question": ("Lateral movement: map every address/service in the range, reuse "
+                  "found credentials across hosts, look for internal-only services, "
+                  "SSH keys, pivot routes; the flag may live on a second host."),
+     "signals": r"(?i)(internal|intranet|pivot|lateral|ssh|second host|内网|横向|跳板)"},
+    {"category": "surface-protocol",
+     "question": ("Attack surface & protocol: custom line protocols, binary files, "
+                  "pcap/media formats, side channels — the flag may hide in a "
+                  "non-HTTP service or behind a file format. tcp tool for raw "
+                  "streams; file/xxd/strings for binaries."),
+     "signals": r"(?i)(protocol|binary|elf|exe|pcap|tcp|raw|format|逆向|协议|二进制)"},
+    {"category": "crypto-decode",
+     "question": ("Crypto & encoding: run crypto_probe on every blob first "
+                  "(base64/hex/XOR/RC4 chain with replay verification); brute "
+                  "short keys; check rot/atbash/reversed text; decode in place, "
+                  "report the decoded flag."),
+     "signals": r"(?i)(decode|cipher|encrypt|rot13|base64|hex|xor|decrypt|encode|解码|加密|密码)"},
+    {"category": "chain-deepen",
+     "question": ("Chain deepening: a flag already landed — the NEXT stage is the "
+                  "scoring engine. Take what the first flag gave (credentials, "
+                  "files, access) and drive one level deeper: second host, second "
+                  "table, priv-esc, the vault behind the door."),
+     "signals": r"(?i)(vault|next stage|deeper|second flag|chain|进阶|第二)"},
+)
+
+
+def _select_roles(ch, addrs, probe_note: str, notes_text: str,
+                  landed_flags: list, n: int) -> list:
+    """角色池指纹选角（ARTEX planner 派 intent → 我们派专家）。
+
+    确定性、零 LLM：题面/探针/账本里的信号命中把专家顶上来；基线
+    inject-data/access-auth 恒近顶（无信号时与旧三路线默认兼容）。
+    同分按池序稳定排序——可测、可复现。
+    """
+    text = " ".join(x for x in (getattr(ch, "description", "") or "",
+                                probe_note or "", notes_text or "") if x)
+    scored = []
+    for i, role in enumerate(_ROLE_POOL):
+        score = (1.0 if role["category"] in ("inject-data", "access-auth")
+                 else 0.0)
+        if re.search(role["signals"], text):
+            score += 2.0
+        if role["category"] == "recon-sweep" and "FAILED" in (probe_note or ""):
+            score += 2.0                       # 探针都挂了：先测绘再挖
+        if role["category"] == "lateral-pivot" and len(addrs or []) > 1:
+            score += 2.0                       # 多地址：横向天然有一席之地
+        if (role["category"] == "chain-deepen" and landed_flags
+                and (getattr(ch, "flag_count", 0) or 0) > len(landed_flags)):
+            score += 2.0                       # 首旗已落：第二跳是得分引擎
+        scored.append((score, i, role))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [role for _, _, role in scored[:max(1, n)]]
+
+
+def _route_seed(i: int, spec: dict) -> str:
+    return (
+        f"[cockpit route {i}] category={spec['category']}\n"
+        f"Your question: {spec['question']}\n"
+        "Parallel routes hunt the SAME container; notes_<code>.md is the shared "
+        "ledger — read it first, then work YOUR question only (do not re-tread "
+        "siblings' vectors). Write findings under a `## ROLE: "
+        f"{spec['category']}` heading in the ledger so siblings and the lead "
+        "build on your work instead of duplicating it. Verify-or-refute with "
+        "the cheapest check; report_flag whatever you confirm."
+    )
+
+# 阴招·凭据保险库：notes 里哪些行算"凭据形状"（密码/密钥/token/JWT/SSH key）
+_VAULT_LINE_RE = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|credential"
+    r"|BEGIN [A-Z ]*PRIVATE KEY|ssh-(rsa|ed25519|dss)\s"
+    r"|eyJ[A-Za-z0-9_-]{8,})")
+
+
+def _flag_case_variants(flag: str) -> list:
+    """HuntForge 移植·大小写回退：提交判错后自动尝试的 flag 形态。
+
+    顺序即优先级：①前缀大小写翻转（flag{↔FLAG{}，他们实盘失败提交的主要
+    形态）②整体 swapcase。去重、去自身，最多 2 个——答错零成本，但别喷成
+    hail-mary 第二春。"""
+    out: list = []
+    head = flag[:5].lower()
+    if head.startswith("flag{"):
+        alt = ("FLAG{" if flag.startswith("flag{") else "flag{") + flag[5:]
+        if alt != flag:
+            out.append(alt)
+    swapped = flag.swapcase()
+    if swapped != flag and swapped not in out:
+        out.append(swapped)
+    return out
+
+
+class Driver:
+    def __init__(self, cfg: Config, llm=None):
+        self.cfg = cfg
+        self.client = TSecClient(cfg.base_url, cfg.token)
+        self.llm = llm or LLMClient(cfg.api_base, cfg.api_key, cfg.models,
+                                    timeout=cfg.llm_timeout)
+        self.executor = ToolExecutor(cfg.workdir, cfg.state_dir,
+                                     on_report_flag=self._report_flag)
+        self.start_ts = time.time()
+        self.deadline_ts = self.start_ts + cfg.total_minutes * 60
+        self.results: dict = {}
+        self.events_path = os.path.join(cfg.state_dir, "events.jsonl")
+        self.results_path = os.path.join(cfg.state_dir, "results.json")
+        self._stop = False
+        self._stop_reason = ""   # 停机原因：CSV 看不出退出路径，这里留痕
+        self._active_code: str | None = None
+        # 槽位治理：start 成功但未成功 close 的 code（close 失败会泄漏活跃槽位，
+        # 平台上限 3 道；槽位满时先回收这些泄漏容器再重试 start）
+        self._leaked: set = set()
+        # 正在被 worker 解题的 code（run 75495 教训：槽位满时把在飞容器
+        # 全关掉腾槽 = 自相残杀；只有"泄漏且不在飞"的才回收）
+        self._in_flight: set = set()
+        # 每题的 watchdog abandon 事件（任务结束探针需要它能弃疗 solver）；
+        # 并行模式下按 code 隔离，_report_flag 经 code 找到对应事件
+        self._abandons: dict = {}
+        # invalid_state 重入队计数（防止槽位永久满时无限循环）
+        self._requeue_count: dict = {}
+        # 跨尝试记忆：每题的 notes_<code>.md 内容（solver 写、driver 读回，
+        # recovery/二轮注入 knowledge——上一轮的自己变成资产而不是陌生人）
+        self._notes: dict = {}
+        # --- 阴招·范围记忆（跨题，全部经 _lock 保护）---
+        # 凭据保险库：各题 notes 里抽出的凭据形状行，注入后续题的 knowledge
+        self._vault: dict = {}
+        # flag 形态学习器：本场已收 flag 样本，供后续题生成候选时对齐形态
+        self._accepted_flags: list = []
+        # 大小写变体已试记录（code, variant）：HuntForge 移植——提交判错
+        # 自动回退 flag{↔FLAG{} 形态，每形态每旗只试一次，防止回环
+        self._variant_tried: set = set()
+        # 天胡扫射计数（hail-mary 自动提交次数，进 summary 供判读）
+        self._auto_submits = 0
+        # --- 并行 worker 共享状态（全部经 _lock 保护）---
+        self._lock = threading.RLock()
+        self._queue: list = []
+        self._attempted: set = set()
+        self._pass_n = 0   # 多轮扫尾计数器（0 = 首攻；run 74815 后新增）
+        # --- HuntForge 容器纪律移植（全部经 _lock 保护）---
+        self._attempts: dict = {}    # code -> solver 次数（主+recovery），同题硬上限
+        self._capped: set = set()    # 已上报封顶的 code（事件只记一次）
+        self._spent: dict = {}       # code -> 累计 solver 墙钟，失速看门狗
+        self._stalled: set = set()   # 已判失速的 code（事件只记一次）
+        self._skills: list = []      # 解题经验归档：蒸馏 digest，新->旧，上限 8
+
+    # ------------------------------------------------------------------ util
+    def log_event(self, event: str, **fields):
+        rec = {"ts": round(time.time(), 3), "event": event, **fields}
+        for _attempt in range(2):
+            try:
+                with self._lock:
+                    with open(self.events_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                break
+            except FileNotFoundError:
+                # state 目录可能被误删（agent 破坏自身环境的兜底）：自愈重建
+                try:
+                    os.makedirs(self.cfg.state_dir, exist_ok=True)
+                except OSError:
+                    break
+            except OSError:
+                break
+        log.info("%s %s", event, {k: v for k, v in fields.items() if k != "ts"})
+
+    def save_results(self):
+        try:
+            os.makedirs(self.cfg.state_dir, exist_ok=True)
+            with self._lock:
+                snapshot = json.loads(json.dumps(self.results))  # 深拷贝，锁外写盘
+            with open(self.results_path, "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh, ensure_ascii=False, indent=2)
+        except OSError as e:
+            log.error("save_results failed: %s", e)
+
+    def time_left(self) -> float:
+        return max(0.0, self.deadline_ts - CLEANUP_RESERVE_S - time.time())
+
+    def _install_signal_handlers(self):
+        def handler(signum, _frame):
+            log.warning("signal %s received; shutting down gracefully", signum)
+            self._stop = True
+            self._stop_reason = f"signal {signum}"
+        for s in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(s, handler)
+            except (OSError, ValueError):
+                pass
+
+    # ------------------------------------------------- platform semantics
+    def _task_alive(self):
+        """任务存活探针（官方文档 §3/§4.2：任务结束后【所有】接口都返回
+        invalid_state）。invalid_state 的文案语言不可依赖（可能是中文），
+        所以用 list_challenges 作为权威判据，而不是匹配错误文案。
+
+        返回 True=存活 / False=已死（或 token 失效）/ None=探测本身失败
+        （网络波动等，保守当作存活，靠重试与总预算兜底）。
+        """
+        try:
+            self.client.list_challenges()
+            return True
+        except InvalidState:
+            return False
+        except TaskNotFound:
+            return False
+        except BenchError:
+            return None
+
+    def _wait_ready(self, code: str, addrs: list, timeout_s: float = 90.0) -> list:
+        """官方文档 §5.1：container_status ∈ pending/available/stop_pending/stopped，
+        且【仅当 available 时 container_addr 才非空】。start 返回 200 后容器
+        可能仍在启动（pending、地址为空）——轮询 challenges 列表直到拿到
+        可用地址，绝不把空地址/半启动靶场交给 solver。"""
+        addrs = list(addrs or [])
+        if addrs:
+            return addrs
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            time.sleep(3)
+            try:
+                fresh = {c.unique_code: c for c in self.client.list_challenges()}
+            except InvalidState:
+                raise  # 任务已结束：交给上层收尾，不在这里空转
+            except BenchError as e:
+                self.log_event("wait_ready_list_failed", code=code, error=str(e))
+                continue
+            ch = fresh.get(code)
+            if ch is None:
+                return []
+            st = getattr(ch, "container_status", "")
+            if st == "available" and ch.container_addr:
+                self.log_event("container_available", code=code,
+                               addrs=list(ch.container_addr))
+                return list(ch.container_addr)
+            if st == "stopped":
+                self.log_event("container_stopped_early", code=code)
+                return []
+        return []
+
+    # ------------------------------------------------------- flag pipeline
+    def _report_flag(self, code: str, flag: str) -> dict:
+        """Single choke point for flag submission. Platform verdict is truth."""
+        self.log_event("flag_candidate", code=code, flag=flag[:80])
+        if self.cfg.dry_run:
+            return {"correct": None, "awarded": 0, "dry_run": True,
+                    "note": "would submit"}
+        try:
+            res = self.client.submit_flag(code, flag)
+            verdict = {
+                "correct": res.correct,
+                "awarded": res.awarded,
+                "cumulative_score": res.cumulative_score,
+                "progress": f"{res.correct_flag_count}/{res.total_flag_count}",
+            }
+            self.log_event("flag_verdict", code=code, correct=res.correct,
+                           awarded=res.awarded,
+                           progress=verdict["progress"])
+            if res.correct:
+                # 阴招·flag 形态学习器：收下样本，后续题对齐形态
+                with self._lock:
+                    if flag not in self._accepted_flags:
+                        self._accepted_flags.append(flag)
+                        del self._accepted_flags[:-12]
+                return verdict
+            # HuntForge 移植·大小写回退：他们实盘"失败提交多为大小写变体"
+            # （flag{↔FLAG{}），且答错零成本——判错就自动换形态再交，
+            # 每 (code, variant) 只试一次防回环。run 75495 的喷子失败里
+            # 若藏着几发"形状对了大小写错"的，这里就捞回来了。
+            for vf in _flag_case_variants(flag):
+                if (code, vf) in self._variant_tried:
+                    continue
+                self._variant_tried.add((code, vf))
+                try:
+                    res2 = self.client.submit_flag(code, vf)
+                except (DuplicateSubmit, InvalidState,
+                        ResourceUnavailable, TransportError):
+                    continue
+                self.log_event("flag_variant_submit", code=code,
+                               flag=vf[:80], correct=res2.correct,
+                               awarded=res2.awarded)
+                if res2.correct:
+                    with self._lock:
+                        if vf not in self._accepted_flags:
+                            self._accepted_flags.append(vf)
+                            del self._accepted_flags[:-12]
+                    return {"correct": True, "awarded": res2.awarded,
+                            "cumulative_score": res2.cumulative_score,
+                            "progress": f"{res2.correct_flag_count}/{res2.total_flag_count}",
+                            "via_variant": vf}
+            return verdict
+        except DuplicateSubmit:
+            self.log_event("flag_duplicate", code=code)
+            return {"correct": False, "duplicate": True,
+                    "note": "already counted; do not resubmit this exact flag"}
+        except InvalidState as e:
+            # 官方文档 §4.2：invalid_state 属共性异常（任务已结束/超时）。
+            # 不依赖文案判死活——用 list_challenges 探针确认：
+            # 任务已死 -> 弃疗本题 solver（置 abandon），上抛无意义（_dispatch
+            # 会把异常吞成文本）；任务存活 -> 按瞬时错误处理，solver 可重试。
+            if self._task_alive() is False:
+                self.log_event("task_dead_during_submit", code=code)
+                abandon = self._abandons.get(code)
+                if abandon is not None:
+                    abandon.set()
+                return {"correct": False, "error": "task_ended",
+                        "message": "platform task has ended; stopping"}
+            self.log_event("flag_submit_invalid_state", code=code, error=str(e))
+            return {"correct": False, "error": "transient",
+                    "message": "platform refused submission; retry shortly"}
+        except (ResourceUnavailable, TransportError) as e:
+            self.log_event("flag_submit_transient", code=code, error=str(e))
+            return {"correct": False, "error": "transient",
+                    "message": "platform unreachable; retry shortly"}
+
+    # ------------------------------------------------------- range memory (阴招)
+    def _vault_from_notes(self, notes: str) -> str:
+        """阴招·凭据保险库：从 notes 抽凭据形状的行（去重、限量 12 行）。"""
+        if not notes:
+            return ""
+        lines: list = []
+        seen: set = set()
+        for ln in notes.splitlines():
+            s = ln.strip().lstrip("#-*| ").strip()
+            if not s or s in seen or len(s) < 6:
+                continue
+            if _VAULT_LINE_RE.search(s):
+                seen.add(s)
+                lines.append(s[:200])
+            if len(lines) >= 12:
+                break
+        return "\n".join(lines)
+
+    def _memory_text(self, code: str) -> str:
+        """阴招·范围记忆：flag 形态学习器 + 跨题凭据保险库（排除本题）。"""
+        parts: list = []
+        with self._lock:
+            samples = list(self._accepted_flags[-8:])
+            vault = [(k, v) for k, v in self._vault.items() if k != code and v]
+        if samples:
+            parts.append("## Flag shapes accepted earlier in this run\n"
+                         + ", ".join(f"`{f}`" for f in samples)
+                         + "\nWhen the target's flag format is ambiguous, "
+                           "generate candidates in these shapes first.")
+        if vault:
+            vtext = "\n\n".join(f"[from {k}]\n{v}" for k, v in vault[:4])
+            parts.append("## Secrets found on OTHER targets in this range\n"
+                         "(shared infrastructure is common — try these "
+                         "credentials, keys and tokens here too)\n" + vtext)
+        return "\n\n".join(parts)
+
+    def _main_model_override(self, ch) -> str:
+        """阴招·难题重炮：hard 题从第一步就用升级模型抢分；
+        easy/medium 留给主模型抢吞吐（升级模型不可用时自动落回退链）。"""
+        if (self.cfg.escalate_on_hard and self.cfg.escalate_model
+                and (ch.difficulty or "").lower() == "hard"):
+            return self.cfg.escalate_model
+        return ""
+
+    # ------------------------------------------------------------- scheduling
+    def _priority(self, ch) -> tuple:
+        diff_rank = {"easy": 0, "medium": 1, "hard": 2}.get(ch.difficulty.lower(), 1)
+        return (diff_rank, ch.level, -ch.total_score, ch.unique_code)
+
+    def _build_queue(self) -> list:
+        challenges = self.client.list_challenges()
+        queue = []
+        for ch in challenges:
+            if ch.is_completed:
+                self.log_event("skip_completed", code=ch.unique_code)
+                continue
+            if self.cfg.only_codes and ch.unique_code not in self.cfg.only_codes:
+                continue
+            if ch.unique_code in self.cfg.skip_codes:
+                continue
+            queue.append(ch)
+        queue.sort(key=self._priority)
+        return queue
+
+    def _per_challenge_budget(self, remaining_count: int) -> float:
+        left = self.time_left()
+        if remaining_count <= 0 or left <= 0:
+            return 0.0
+        share = left / remaining_count
+        # 单位统一为秒：per_challenge_min/max 配置语义是分钟（run 74815
+        # 真凶——share 是秒、夹逼值是分钟，90s 预算造成每题 ~2min 早退）
+        return float(min(max(share, self.cfg.per_challenge_min * 60),
+                         self.cfg.per_challenge_max * 60))
+
+    # ------------------------------------------------------------ challenge
+    def _close_with_retry(self, code: str, attempts: int = 6) -> bool:
+        """close 幂等；官方须知：start/stop 超时与 503-resource_unavailable
+        为预期内响应，应重试直到启停成功（最佳实践第 3 条）。"""
+        for i in range(attempts):
+            try:
+                self.client.close_challenge(code)
+                self.log_event("challenge_closed", code=code)
+                return True
+            except InvalidState:
+                # 已停止/未在运行：等效已关闭
+                self.log_event("challenge_closed", code=code, note="already stopped")
+                return True
+            except (ResourceUnavailable, TransportError) as e:
+                self.log_event("close_retry", code=code, attempt=i + 1, error=str(e))
+                time.sleep(min(30.0, 5.0 * (i + 1)))
+            except BenchError as e:
+                self.log_event("close_failed", code=code, error=str(e))
+                return False
+        return False
+
+    # ------------------------------------------------------- recon / notes
+    def _auto_recon(self, addrs: list) -> str:
+        """确定性预侦察：harness 替模型跑掉最 boring 的前几步
+        （HTTP 头/正文、robots.txt、.git 泄露、.env 泄露、nmap top-50），
+        把事实注入 solver——弱模型不再浪费 3-5 步重新发现"目标是什么"。
+        全部 try/except 包裹：任何一步失败都不拖垮 solve。"""
+        if not addrs:
+            return ""
+        addr = addrs[0]
+        rest = addr.split("://")[-1]
+        host = rest.split("/")[0]
+        port = ""
+        if ":" in host:
+            host, port = host.rsplit(":", 1)
+        base = f"http://{host}" + (f":{port}" if port else "")
+
+        def _run(cmd: str, timeout: int) -> str:
+            try:
+                out = (self.executor.shell(cmd, timeout=timeout,
+                                           session="__recon__") or "").strip()
+                # 无 shell 环境（如 Windows 开发机）：错误文本不算情报
+                if out.startswith("shell error:"):
+                    return ""
+                # shell 工具输出有包装（exit=N\n--- stdout ---\n…）：
+                # 取 stdout 段，否则 HTTP 性/robots/.git 判定全被包装骗
+                if "--- stdout ---" in out:
+                    out = out.split("--- stdout ---\n", 1)[1]
+                    out = out.split("\n--- stderr ---", 1)[0].strip()
+                return out
+            except Exception:  # noqa: BLE001
+                return ""
+
+        parts: list[str] = []
+        headers = _run(f"curl -sS -m 8 -D - -o /dev/null {base}/", 12)
+        is_http = headers.lstrip().startswith("HTTP/")
+        banner = ""
+        if port and not is_http:
+            # 非 HTTP 迹象：一次 tcp 探针两用——curl 缺席/shell 不可用时定
+            # HTTP 性（服务回 "HTTP/..." 哪怕 4xx/5xx = 会说 HTTP）；真协议题
+            # 则顺手把 banner 抓了，下面 NOT HTTP 分支直接复用不重发。
+            # 探针发规整请求行（未知方法）：HTTP 服务回带状态行的 501；
+            # 裸 "HELP" 会被 http.server 当 HTTP/0.9 只回正文（3.14 实测）。
+            try:
+                banner = self.executor.tcp(host, int(port),
+                                           "HELP / HTTP/1.0\r\n\r\n",
+                                           timeout=5, session="__recon__")
+                m0 = re.search(r"--- text ---\n(.*?)\n--- hex ---",
+                               banner or "", re.S)
+                first = (m0.group(1) if m0 else (banner or "")).lstrip()
+                if first.startswith("HTTP/"):
+                    is_http, headers = True, first
+            except Exception:  # noqa: BLE001
+                banner = ""
+        if is_http:
+            parts.append("## HTTP response headers\n" + _clip(headers, 500))
+            body = _run(f"curl -sS -m 8 {base}/ | head -c 500", 12)
+            if body:
+                parts.append("## Body head\n" + _clip(body, 400))
+            robots = _run(f"curl -sS -m 6 {base}/robots.txt | head -c 250", 10)
+            if robots and "404" not in robots[:80]:
+                parts.append("## robots.txt\n" + _clip(robots, 250))
+            gitchk = _run(f"curl -sS -m 6 {base}/.git/HEAD | head -c 120", 10)
+            if gitchk and "ref:" in gitchk:
+                parts.append("## .git EXPOSED (dump it: git-dumper or manual)\n"
+                             + _clip(gitchk, 120))
+            envf = _run(f"curl -sS -m 6 {base}/.env | head -c 200", 10)
+            if envf and "=" in envf and "404" not in envf[:60]:
+                parts.append("## .env leaked\n" + _clip(envf, 200))
+        elif port:
+            # HuntForge 缺陷 #15：非 HTTP 端口 = 协议题——4 发 curl 打在一个
+            # 不回 HTTP 的服务上全是超时白烧（他们 f1 题每轮 ~60s）。
+            # 改成一次 banner 抓取，并直接告诉 solver 用 tcp 工具。
+            note = (f"## Port {port} is NOT HTTP — protocol challenge. "
+                    f"Use the tcp tool (same session stays connected): "
+                    f"send empty/HELP first, read the banner, then probe "
+                    f"commands turn by turn.\n")
+            m = re.search(r"--- text ---\n(.*?)\n--- hex ---",
+                          banner or "", re.S)
+            grab = (m.group(1).strip() if m else "")
+            if grab:
+                note += "Banner: " + _clip(grab, 400)
+            parts.append(note)
+        if shutil.which("nmap"):
+            scan = _run(f"nmap -sT -Pn -T4 --top-ports 50 {host}", 40)
+            if scan:
+                open_lines = [l for l in scan.splitlines()
+                              if "/tcp" in l and "open" in l]
+                parts.append("## nmap top-50 open ports\n"
+                             + ("\n".join(open_lines) or "(none found)"))
+        return "\n\n".join(parts)
+
+    def _notes_text(self, code: str) -> str:
+        """读取 solver 留下的跨尝试笔记（截断防 prompt 爆炸）。"""
+        p = os.path.join(self.executor.workdir, f"notes_{code}.md")
+        try:
+            with open(p, encoding="utf-8") as fh:
+                return fh.read()[:3000]
+        except OSError:
+            return ""
+
+    def _archive_skill(self, code: str, outcome: dict) -> None:
+        """解出的题蒸馏成 digest 供后续题借鉴（HuntForge 经验归档移植）。
+
+        只保留 notes_<code>.md 里 FACTS/ASSETS/TRIED/FLAG 小节，40 行封顶，
+        新->旧、总量上限 8——知识是方法论不是答案：后续题借鉴的是
+        "这类题怎么打出来的"，不是这道题的 flag。
+        """
+        notes = self._notes.get(code) or ""
+        if not notes:
+            return
+        keep: list = []
+        section = ""
+        for line in notes.splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                section = s
+                continue
+            if not s:
+                continue
+            if any(k in section.upper()
+                   for k in ("FACT", "ASSET", "TRIED", "FLAG")):
+                keep.append(line)
+        if not keep:
+            return
+        digest = "\n".join(keep[:40])
+        with self._lock:
+            self._skills.insert(
+                0, {"code": code, "digest": digest,
+                    "flags": list(outcome.get("flags") or [])})
+            del self._skills[8:]
+        self.log_event("skill_archived", code=code,
+                       lines=len(keep[:40]),
+                       flags=len(outcome.get("flags") or []))
+
+    def _solve_challenge(self, ch, remaining_count: int = 1) -> dict:
+        code = ch.unique_code
+        self._active_code = code
+        # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining），
+        # 再被 per_challenge_min/max 夹住：早解的题少占，晚解的题有保底
+        budget = self._per_challenge_budget(max(1, remaining_count))
+        deadline = time.time() + budget
+        outcome = {"code": code, "flags": [], "status": "unknown",
+                   "attempts": 0}
+
+        # start container (idempotent; 官方须知：503/超时可重试直到成功——第 3 条)
+        addrs: list = []
+        started = False
+        for attempt in range(8):
+            try:
+                res = self.client.start_challenge(code)
+            except InvalidState as e:
+                # 官方文档 §5.2：start 的 invalid_state = 活跃实例数达上限（3）。
+                # 文案语言不可依赖（可能是中文），用探针判任务死活：
+                # 任务死了才上抛；活着则先回收泄漏槽位再退避重试。
+                if self._task_alive() is False:
+                    raise
+                with self._lock:
+                    leaked_snapshot = sorted(
+                        c for c in self._leaked if c not in self._in_flight)
+                for leaked in leaked_snapshot:
+                    if leaked != code:
+                        self._close_with_retry(leaked, attempts=2)
+                self.log_event("start_blocked_slots_full", code=code,
+                               attempt=attempt + 1, error=str(e))
+                time.sleep(min(30.0, 10.0 * (attempt + 1)))
+                continue
+            except (ResourceUnavailable, TransportError) as e:
+                self.log_event("start_retry", code=code, attempt=attempt + 1,
+                               error=str(e))
+                time.sleep(min(30.0, 5.0 * (attempt + 1)))
+                continue
+            # start 成功 ≠ 容器就绪：pending 阶段地址为空（§5.1），
+            # 轮询等到 available 拿到地址为止；拿不到就关掉重来
+            addrs = self._wait_ready(code, list(res.container_addr or []))
+            if addrs:
+                started = True
+                break
+            self.log_event("start_no_addr", code=code, attempt=attempt + 1)
+            self._close_with_retry(code, attempts=2)
+            time.sleep(5)
+        if not started:
+            outcome["status"] = "start_failed"
+            return outcome
+
+        with self._lock:
+            self._leaked.add(code)
+            self._in_flight.add(code)
+        self.log_event("challenge_started", code=code, addrs=addrs,
+                       budget_s=round(budget))
+
+        # 靶场连通性探针：start 成功后立刻探一次目标地址。把
+        # "VPN 没通/容器没起来" 与 "模型不会打" 两类死因分开，
+        # 并把结论注入 solver 的系统提示（模型能据此决定换端口/换协议）。
+        probe_note = ""
+        if addrs:
+            # 挑 HTTP 地址再探：双容器/协议题的 addrs[0] 可能是非 HTTP 端口
+            # （EchoDeck:1337）——http 探它只剩错误文本（HuntForge #15 同族）。
+            # 依次试，取第一个有真实 HTTP 应答的；全错就用第一个的结论。
+            probe_addr = addrs[0]
+            head = "(empty)"
+            try:
+                for cand in addrs:
+                    probe_addr = cand
+                    probe_url = cand if "://" in cand else f"http://{cand}"
+                    probe = self.executor.http("GET", probe_url, timeout=10)
+                    head = (probe or "").splitlines()[0] if probe else "(empty)"
+                    if not head.startswith("HTTP error"):
+                        break
+                probe_note = f"{probe_addr} -> {head[:80]}"
+                self.log_event("target_probe", code=code, addr=probe_addr,
+                               result=head[:120])
+            except Exception as e:  # noqa: BLE001
+                probe_note = f"{probe_addr} -> PROBE FAILED: {str(e)[:80]}"
+                self.log_event("target_probe", code=code, addr=probe_addr,
+                               error=str(e)[:120])
+
+        # harness 预侦察：把 boring 的前几步跑掉，事实直接喂给模型
+        recon = self._auto_recon(addrs) if addrs else ""
+        if recon:
+            self.log_event("auto_recon", code=code, chars=len(recon))
+
+        # hint 策略（官方文档 §5.3：hint 可能为空，为空时扣分比例为 0）：
+        #   AGENT_USE_HINT=1  -> 解题前直接取（旧行为，扣分确定）；
+        #   默认（自适应）    -> solver 卡壳（40% 步数预算无 flag）才取，
+        #                       空 hint 零成本，难题多一条活路。
+        def _fetch_hint():
+            try:
+                return self.client.get_hint(code)
+            except BenchError as e:
+                self.log_event("hint_fetch_failed", code=code, error=str(e))
+                return None
+
+        knowledge = load_knowledge(ch)
+        # 跨尝试记忆：上一轮（或二轮重排前）的 notes 注回 knowledge
+        prev_notes = self._notes.get(code) or ""
+        if prev_notes:
+            knowledge += (f"\n\n# Notes from a previous attempt on this challenge\n"
+                          f"(the full file is notes_{code}.md in your workdir — "
+                          f"read it with read_file first, build on it, and do "
+                          f"NOT repeat the dead ends recorded there)\n"
+                          + prev_notes)
+        # flag 形态学习器 + 凭据保险库：跨题范围记忆注进 knowledge
+        mem = self._memory_text(code)
+        if mem:
+            knowledge += "\n\n" + mem
+        # 经验归档（HuntForge 移植）：已解题的蒸馏 digest 注入最近两条——
+        # 后面的题站在前面的肩膀上
+        with self._lock:
+            skills = list(self._skills[:2])
+        if skills:
+            knowledge += "".join(
+                "\n\n# Solved-skill digest: " + sk["code"] + "\n" + sk["digest"]
+                for sk in skills)
+            self.log_event("skill_injected", count=len(skills),
+                           codes=[sk["code"] for sk in skills])
+
+        if self.cfg.use_hint and not ch.is_completed:
+            hint = _fetch_hint()
+            if hint:
+                knowledge += f"\n\n# Platform hint (score penalty applied)\n{hint}\n"
+                self.log_event("hint_used", code=code)
+
+        # solve 放工作线程 + 硬墙钟截止（watchdog，官方须知第 5 条兜底机制）：
+        # 卡死的 LLM 调用/ shell 不得拖垮整个 run。超时即置 abandon 标志
+        # （solver 在检查点退出）并击杀其活跃进程——防止残留进程攻击
+        # close 后可能已重新分配给其他题目的 IP（第 2 条）。
+        abandon = threading.Event()
+        with self._lock:
+            self._abandons[code] = abandon
+        adaptive = not self.cfg.use_hint and self.cfg.adaptive_hint
+        # 多轮扫尾轮换：pass>=2 且配了升级模型 -> 升级模型当主炮、温度 0.7
+        # 换攻击多样性、use_hint 关闭时强制取 hint。run 74815 教训：
+        # 两轮同策略零提交，轮换制造差异才有翻面机会。
+        revisit = self._pass_n >= 2 and bool(self.cfg.escalate_model)
+        model_override = self._main_model_override(ch)
+        solver_temp = 0.2
+        if revisit:
+            model_override = self.cfg.escalate_model
+            solver_temp = 0.7
+            if not self.cfg.use_hint:
+                hint = _fetch_hint()
+                if hint:
+                    knowledge += (f"\n\n# Platform hint (revisit pass "
+                                  f"{self._pass_n}, score penalty applied)\n"
+                                  f"{hint}\n")
+                    self.log_event("hint_used", code=code,
+                                   pass_n=self._pass_n)
+        solver = Solver(self.llm, self.executor, code, abandon_event=abandon,
+                        hint_provider=_fetch_hint if adaptive else None,
+                        temperature=solver_temp,
+                        model_override=model_override,
+                        stop_check=lambda: self._stop)
+        result_box: dict = {}
+
+        def _run_solver():
+            try:
+                result_box["report"] = solver.solve(
+                    ch, addrs, knowledge, deadline,
+                    self.cfg.max_steps_per_challenge, probe_note=probe_note,
+                    pre_recon=recon)
+            except Exception:  # noqa: BLE001
+                result_box["error"] = traceback.format_exc()[-2000:]
+
+        solver_thread = threading.Thread(target=_run_solver, daemon=True,
+                                         name=f"solve-{code}")
+        solver_thread.start()
+        solver_thread.join(timeout=max(1.0, deadline + SOLVER_GRACE_S - time.time()))
+        if solver_thread.is_alive():
+            abandon.set()
+            try:
+                self.executor.kill_active(session=code)
+            except Exception:  # noqa: BLE001
+                pass
+            self.log_event("solver_timeout_abandon", code=code,
+                           budget_s=round(budget))
+            outcome["status"] = "timeout"
+        elif "error" in result_box:
+            outcome["status"] = "solver_crash"
+            self.log_event("solver_crash", code=code,
+                           traceback=result_box["error"])
+        else:
+            report = result_box.get("report") or {}
+            outcome["flags"] = report.get("flags_accepted", [])
+            outcome["steps"] = report.get("steps")
+            with self._lock:
+                self._auto_submits += int(report.get("auto_submits") or 0)
+            outcome["status"] = ("solved" if ch.flag_count and
+                                 len(outcome["flags"]) >= ch.remaining_flags
+                                 else "partial")
+        with self._lock:
+            self._abandons.pop(code, None)
+
+        # 收走本轮笔记：存入 _notes（供二轮重排用），若有增量且即将
+        # recovery，直接追加进 knowledge 让 solver2 带着记忆重启
+        notes_now = self._notes_text(code)
+        if notes_now:
+            with self._lock:
+                self._notes[code] = notes_now
+            # 阴招·凭据保险库：本题 notes 里的凭据形状行入库，供后续题复用
+            v = self._vault_from_notes(notes_now)
+            if v:
+                with self._lock:
+                    self._vault[code] = v
+            if notes_now != prev_notes:
+                knowledge += ("\n\n# Notes written during the attempt that "
+                              "just ended\n" + notes_now)
+
+        # one recovery attempt if the range seems broken: stop -> start
+        # （官方须知第 1 条：agent 可能把靶场打挂——dos/误删 flag 文件——
+        #   stop→start 重启全新靶场环境即可恢复；启停均幂等、可重试）
+        # 预算硬上限：recovery 不超过本题剩余预算（deadline），也不超过全局剩余时间
+        recover_budget = min(600.0, self.time_left(), max(0.0, deadline - time.time()))
+        if outcome["status"] != "solved" and recover_budget > 0 and self.time_left() > 120:
+            try:
+                self._close_with_retry(code)
+                time.sleep(3)
+                res = None
+                for i in range(3):
+                    try:
+                        res = self.client.start_challenge(code)
+                        break
+                    except (ResourceUnavailable, TransportError) as e:
+                        self.log_event("restart_start_retry", code=code,
+                                       attempt=i + 1, error=str(e))
+                        time.sleep(min(20.0, 5.0 * (i + 1)))
+                if res is None:
+                    self.log_event("restart_failed", code=code,
+                                   error="start after restart kept failing")
+                else:
+                    addrs2 = self._wait_ready(code, list(res.container_addr or []))
+                    if addrs2:
+                        self.log_event("range_restarted", code=code, addrs=addrs2)
+                        # 重启后靶场地址可能已变：重探一次并注入结论
+                        probe_note2 = probe_note
+                        try:
+                            pa = addrs2[0]
+                            pu = pa if "://" in pa else f"http://{pa}"
+                            p = self.executor.http("GET", pu, timeout=10)
+                            h = (p or "").splitlines()[0] if p else "(empty)"
+                            probe_note2 = f"{pa} -> {h[:80]} (after restart)"
+                        except Exception as e:  # noqa: BLE001
+                            probe_note2 = (f"{addrs2[0]} -> PROBE FAILED: "
+                                           f"{str(e)[:80]} (after restart)")
+                        # recovery = auditor 第二生命：驾驶舱并行委派（≥2 路线）
+                        # 或旧版单发升级模型——AGENT_COCKPIT_ROUTES 选路
+                        routes_n = max(0, min(3, self.cfg.cockpit_routes))
+                        if routes_n >= 2:
+                            self._cockpit_fanout(ch, code, addrs2, knowledge,
+                                                 notes_now, probe_note2,
+                                                 outcome, recover_budget)
+                        else:
+                            # recovery = auditor 第二生命：升级模型（AGENT_ESCALATE_MODEL，
+                            # 配置则优先于回退链）+ 更高温度换攻击多样性 + auditor 种子
+                            # 协议强制"挑一个 TRIED 之外的向量"（Pojun 三视角/三通道借鉴）
+                            solver2 = Solver(self.llm, self.executor, code,
+                                             hint_provider=_fetch_hint if adaptive else None,
+                                             temperature=0.7,
+                                             model_override=self.cfg.escalate_model,
+                                             stop_check=lambda: self._stop)
+                            deadline2 = time.time() + recover_budget
+                            try:
+                                report2 = solver2.solve(ch, addrs2, knowledge, deadline2,
+                                                        max(20, self.cfg.max_steps_per_challenge // 2),
+                                                        probe_note=probe_note2,
+                                                        seed_note=AUDITOR_NOTE)
+                            except Exception:  # noqa: BLE001
+                                # recovery 阶段 solver 崩溃（含不可恢复 LLM 错误）不拖垮整个 run
+                                self.log_event("recovery_solver_crash", code=code,
+                                               traceback=traceback.format_exc()[-2000:])
+                                report2 = {"flags_accepted": []}
+                            merged = list(dict.fromkeys(outcome["flags"] + report2["flags_accepted"]))
+                            outcome["flags"] = merged
+                            # 完成判定统一用 remaining_flags 口径（与主流程一致）
+                            if len(merged) >= ch.remaining_flags:
+                                outcome["status"] = "solved"
+            except BenchError as e:
+                self.log_event("restart_failed", code=code, error=str(e))
+
+        # 经验归档：解出即蒸馏三账本为可复用 digest（HuntForge
+        # "成功解题自动归档经验 skill" 移植；内存态，上限 8 条）
+        if outcome["status"] == "solved":
+            self._archive_skill(code, outcome)
+
+        # close container, release the slot（幂等；重试直到成功——第 3 条）
+        if self._close_with_retry(code):
+            with self._lock:
+                self._leaked.discard(code)
+        else:
+            # close 持续失败时用 challenges 列表对账真实容器状态，避免槽位泄漏（第 4 条）
+            try:
+                fresh = {c.unique_code: c for c in self.client.list_challenges()}
+                st = getattr(fresh.get(code), "container_status", "?")
+                self.log_event("close_gave_up", code=code, container_status=st)
+            except BenchError:
+                pass
+
+        with self._lock:
+            self._in_flight.discard(code)
+        self._active_code = None
+        return outcome
+
+    # ------------------------------------------------------------ cockpit
+    def _cockpit_fanout(self, ch, code: str, addrs: list, knowledge: str,
+                        notes_text: str, probe_note: str, outcome: dict,
+                        budget_s: float) -> None:
+        """驾驶舱委派（HuntForge 模式 A 移植 + ARTEX 角色池选角）。
+
+        前提（调用方已满足）：主 solver 打满本次预算没拿旗 / 靶场已重启
+        并重探 / 预算有剩。路线并行打同一容器（共享 session cwd + 共享
+        notes 账本）；路线不动容器、不吃 hint、不 close——lead（这里）
+        统一 submit（report_flag 已接平台裁决）+ 判完成 + close。
+        每路回报契约 JSON 进 outcome["routes"]（results.json 可见）。
+
+        选角信号只读题面/探针/账本（notes_text）——knowledge 是样板
+        playbook，人人共享，扫它会偏置所有题向同一批角色。
+        """
+        n = max(2, min(3, self.cfg.cockpit_routes))
+        # 并行语义：墙钟 ≈ 单路预算（路线同时跑），不逐路累加
+        route_budget = max(60.0, min(budget_s, 420.0))
+        steps = max(20, self.cfg.max_steps_per_challenge // 2)
+        # 角色池指纹选角（ARTEX planner 派专家）：题面/探针/账本信号决定
+        # 上哪几位专家；无信号时与旧三路线默认兼容（inject-data + access-auth）
+        specs = _select_roles(ch, addrs, probe_note, notes_text,
+                              outcome.get("flags") or [], n)
+        threads: list = []
+        boxes: list = []
+        for i, spec in enumerate(specs):
+            box = {"report": None, "error": None, "timeout": False}
+            boxes.append(box)
+            # 路线差异化（抄细不照抄）：第一路 = 升级模型 + 0.7 温度，
+            # 其余 = 主链模型 + 高温度；问题域互不重叠
+            model_ovr = (self.cfg.escalate_model
+                         if (i == 0 and self.cfg.escalate_model) else "")
+            temp = (0.7, 0.9, 0.9)[i]
+            abandon = threading.Event()
+            rno = i + 1
+
+            def _run(box=box, spec=spec, model_ovr=model_ovr, temp=temp,
+                     abandon=abandon, rno=rno):
+                try:
+                    solver = Solver(self.llm, self.executor, code,
+                                    hint_provider=None,   # hint 预算归主线；路线用共享账本
+                                    temperature=temp,
+                                    model_override=model_ovr,
+                                    stop_check=lambda: self._stop)
+                    box["report"] = solver.solve(
+                        ch, addrs, knowledge, time.time() + route_budget,
+                        steps, probe_note=probe_note,
+                        seed_note=_route_seed(rno, spec))
+                except Exception:  # noqa: BLE001
+                    box["error"] = traceback.format_exc()[-1200:]
+
+            t = threading.Thread(target=_run, daemon=True,
+                                 name=f"cockpit-{code}-r{rno}")
+            threads.append((t, abandon, spec))
+            t.start()
+
+        self.log_event("cockpit_fanout", code=code, routes=n,
+                       categories=[s["category"] for s in specs],
+                       budget_s=round(route_budget))
+
+        contracts: list = []
+        for (t, abandon, spec), box in zip(threads, boxes):
+            t.join(timeout=route_budget + SOLVER_GRACE_S)
+            if t.is_alive():
+                # per-route 看门狗：只 abandon 不 kill_active——共享 session
+                # 会误杀兄弟路线的前台进程（主 solver 独享 session 时才杀）
+                abandon.set()
+                box["timeout"] = True
+            report = box.get("report") or {}
+            contracts.append({
+                "category": spec["category"],
+                "question": spec["question"],
+                "summary": (f"{len(report.get('flags_accepted') or [])} flag(s) "
+                            f"accepted, {report.get('steps', '?')} steps"
+                            + (" (timeout)" if box["timeout"] else "")
+                            + (f" | error: {box['error'][:120]}"
+                               if box["error"] else "")),
+                "artifactPaths": [f"notes_{code}.md"],
+                "expectedOutput": "flag",
+            })
+        outcome["routes"] = contracts
+
+        route_flags = [f for box in boxes
+                       for f in (box.get("report") or {}).get("flags_accepted") or []]
+        merged = list(dict.fromkeys(outcome["flags"] + route_flags))
+        outcome["flags"] = merged
+        with self._lock:
+            self._auto_submits += sum(
+                int((box.get("report") or {}).get("auto_submits") or 0)
+                for box in boxes)
+        # 完成判定统一用 remaining_flags 口径（与主流程/旧版 recovery 一致）
+        if len(merged) >= ch.remaining_flags:
+            outcome["status"] = "solved"
+
+    # ------------------------------------------------------------------ run
+    def run(self) -> int:
+        self._install_signal_handlers()
+        os.makedirs(self.cfg.state_dir, exist_ok=True)
+        os.makedirs(self.cfg.workdir, exist_ok=True)
+
+        problems = self.cfg.validate()
+        if problems:
+            for p in problems:
+                log.error("config: %s", p)
+            return 2
+
+        self.log_event("run_start", base_url=self.cfg.base_url,
+                       models=self.cfg.models, total_minutes=self.cfg.total_minutes,
+                       env_file=self.cfg.env_file or "-")
+
+        # LLM 预检：平台跑分第一时间暴露网关/密钥/模型名/工具能力问题，
+        # 避免"50 道题全部空转关闭"这种事后才能发现的失败。
+        # 结论同时打 stdout（用户在沙箱外唯一能看的地方）。
+        if self.cfg.llm_preflight:
+            try:
+                probe = self.llm.chat(
+                    [{"role": "user", "content": "Reply with exactly: PONG"}])
+                reply = str(probe.get("content", ""))[:40]
+                self.log_event("llm_preflight", ok=True, reply=reply,
+                              model=getattr(self.llm, "last_model", ""))
+                print(f"[preflight] llm=OK reply={reply!r} "
+                      f"model={getattr(self.llm, 'last_model', '?')}", flush=True)
+            except LLMAuthError as e:
+                # HuntForge 缺陷 #9：fail-closed——密钥被拒不会越跑越好，
+                # 别用 460 分钟把 50 道题全部空转关闭（auth 在 chat() 里
+                # 零重试直接上抛，这里接住就是全链判死）。
+                self.log_event("llm_preflight", ok=False, error=str(e)[:200])
+                print(f"[preflight] llm=AUTH FAILED (fatal): {str(e)[:120]}",
+                      flush=True)
+                return 2
+            except Exception as e:  # noqa: BLE001
+                self.log_event("llm_preflight", ok=False, error=str(e)[:200])
+                log.warning("LLM preflight FAILED: %s — check AGENT_API_BASE / "
+                            "AGENT_API_KEY / AGENT_MODELS and network (VPN?)", e)
+                print(f"[preflight] llm=FAILED: {str(e)[:120]}", flush=True)
+            # 工具调用能力检查：带 tools 请求，看 tool_calls 回不回得来。
+            # 回不来 = 网关/模型不支持函数调用格式，text-to-tool 围栏兜底成为主力。
+            try:
+                resp = self.llm.chat(
+                    [{"role": "user",
+                      "content": "Call the shell tool with command `echo hi`."}],
+                    tools=TOOL_SCHEMAS)
+                can_tools = bool(resp.get("tool_calls"))
+                self.log_event("llm_toolcall_check", ok=can_tools)
+                print("[preflight] tool_calls=" + (
+                    "yes" if can_tools else
+                    "NO — falling back to text-fence execution"), flush=True)
+            except Exception as e:  # noqa: BLE001
+                self.log_event("llm_toolcall_check", ok=False, error=str(e)[:200])
+                print(f"[preflight] toolcall_check=FAILED: {str(e)[:100]}",
+                      flush=True)
+
+        try:
+            queue = self._build_queue()
+        except TaskNotFound as e:
+            log.error("task_not_found — check BENCHMARK_TOKEN: %s", e)
+            return 3
+        except (BenchError, TransportError) as e:
+            log.error("cannot list challenges: %s", e)
+            return 3
+
+        self.log_event("queue_built", count=len(queue),
+                       codes=[c.unique_code for c in queue])
+        if not queue:
+            log.info("nothing to do (all completed or filtered out)")
+            return 0
+
+        with self._lock:
+            self._queue = list(queue)
+            self._attempted = set()
+
+        # 主跑 + 多轮扫尾：预算剩余且存在未解题就持续再攻。
+        # run 74815 教训：旧逻辑封顶两轮，50 题 67min 打完、393min 闲置退场。
+        # 每轮是一次策略轮换（见 _solve_challenge 的 revisit 分支）：
+        # 升级模型主炮 + 强制 hint + 更高温度——同题不同火力不同攻面。
+        passes = 0
+        try:
+            while True:
+                self._run_pass()
+                if not self._second_pass_available():
+                    break
+                if passes >= self.cfg.max_passes:
+                    log.info("max_passes (%d) reached; stopping sweeps",
+                             self.cfg.max_passes)
+                    break
+                passes += 1
+                self._pass_n = passes
+                self._prepare_second_pass()
+                if not self._queue:
+                    break
+        finally:
+            # 优雅退出（正常结束 / _stop 信号路径）：回收所有后台任务，
+            # terminate -> kill -> wait，避免孤儿进程残留
+            try:
+                self.executor.shutdown_background()
+            except Exception:  # noqa: BLE001
+                pass
+
+        # final summary
+        solved = sum(1 for r in self.results.values() if r.get("status") == "solved")
+        # 停机原因：run 75495 在 248/460min 收工且留两行无尾 start，
+        # CSV 分辨不出"平台掐的"还是"自己退的"——stdout 留痕供下次对账
+        stop_reason = self._stop_reason or (
+            "budget_exhausted" if time.time() >= self.deadline_ts
+            else "sweeps_done")
+        self.log_event("run_end", solved=solved,
+                       total=len(self.results),
+                       elapsed_s=round(time.time() - self.start_ts),
+                       stop_reason=stop_reason)
+        self.save_results()
+        # 汇总里带上 LLM 健康度：用户在沙箱外唯一能看到的输出，
+        # no_tools_fallbacks≈calls 即"模型全程没拿到工具"的头号死因
+        summary = {
+            "solved": solved,
+            "touched": len(self.results),
+            "elapsed_min": round((time.time() - self.start_ts) / 60, 1),
+            "stop_reason": stop_reason,
+            "llm_calls": getattr(self.llm, "calls", 0),
+            "llm_failures": getattr(self.llm, "failures", 0),
+            "llm_no_tools_fallbacks": getattr(self.llm, "no_tools_fallbacks", 0),
+            "llm_simple_tools_fallbacks": getattr(self.llm, "simple_tools_fallbacks", 0),
+            "llm_truncated": getattr(self.llm, "truncated", 0),
+            "llm_tokens_in": getattr(self.llm, "tokens_in", 0),
+            "llm_tokens_out": getattr(self.llm, "tokens_out", 0),
+            "llm_tokens_by_model": {m: {"in": v[0], "out": v[1]}
+                                    for m, v in (getattr(self.llm,
+                                                         "tokens_by_model",
+                                                         None) or {}).items()},
+            "hail_mary_submits": self._auto_submits,
+            "llm_model": getattr(self.llm, "last_model", ""),
+            "results_file": self.results_path,
+        }
+        self._write_summary(summary)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    def _write_summary(self, summary: dict) -> None:
+        """summary.json 落盘：run_report.py 报表页的数据源之一。
+        尽力而为——写不进 state 目录不拖垮收尾。"""
+        try:
+            with open(os.path.join(self.cfg.state_dir, "summary.json"),
+                      "w", encoding="utf-8") as fh:
+                json.dump(summary, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ worker pool
+    def _run_pass(self) -> None:
+        """跑一轮：parallel 个 worker 并发消费队列（平台活跃容器上限 3）。
+
+        50 题 / 8h 的赛制下串行平均每题不足 10 分钟；并行是吞吐的第一杠杆。
+        各 worker 的 solver/executor session/预算/弃疗全部按题隔离。
+        """
+        n = max(1, self.cfg.parallel)
+        workers = [threading.Thread(target=self._worker, daemon=True,
+                                     name=f"worker-{i}") for i in range(n)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+    def _worker(self) -> None:
+        while not self._stop and self.time_left() > 0:
+            try:
+                with self._lock:
+                    if not self._queue:
+                        return
+                    ch = self._queue.pop(0)
+                    if ch.unique_code in self._attempted:
+                        continue
+                    # 同题尝试硬上限（HuntForge 容器纪律）：封顶即让位，
+                    # 预算留给还没碰过的题；事件只记一次
+                    if (self._attempts.get(ch.unique_code, 0)
+                            >= self.cfg.max_attempts_per_challenge):
+                        if ch.unique_code not in self._capped:
+                            self._capped.add(ch.unique_code)
+                            self.log_event(
+                                "challenge_capped", code=ch.unique_code,
+                                attempts=self._attempts.get(
+                                    ch.unique_code, 0),
+                                cap=self.cfg.max_attempts_per_challenge)
+                        continue
+                    self._attempted.add(ch.unique_code)
+                    remaining = len(self._queue) + 1
+                log.info("solving %s (score=%d flags=%d/%d) budget=%.0fmin",
+                         ch.unique_code, ch.total_score,
+                         ch.correct_flag_count, ch.flag_count,
+                         self._per_challenge_budget(remaining) / 60)
+                _t0 = time.time()
+                try:
+                    outcome = self._solve_challenge(ch, remaining_count=remaining)
+                except TaskNotFound:
+                    log.error("task_not_found mid-run; workers stopping")
+                    self._stop = True
+                    self._stop_reason = "task_not_found"
+                    return
+                except InvalidState as e:
+                    # 不依赖文案判任务死活（可能是中文）：list 探针说了算。
+                    # 任务死了才停；活着（槽位满等）退避重入队，
+                    # 重入队需次数上限，防止槽位永久满时无限循环。
+                    if self._task_alive() is False:
+                        log.error("task ended (invalid_state): %s", e)
+                        self._stop = True
+                        self._stop_reason = "task ended (invalid_state)"
+                        return
+                    with self._lock:
+                        n = self._requeue_count.get(ch.unique_code, 0) + 1
+                        self._requeue_count[ch.unique_code] = n
+                    if n >= 3:
+                        log.warning("challenge %s keeps hitting invalid_state; moving on",
+                                    ch.unique_code)
+                        with self._lock:
+                            self.results[ch.unique_code] = {
+                                "code": ch.unique_code, "status": "error",
+                                "error": str(e)}
+                        self.save_results()
+                        continue
+                    self.log_event("invalid_state_requeue", code=ch.unique_code,
+                                   requeue_n=n, error=str(e))
+                    # 重入队等待槽位释放：必须从 attempted 移除，
+                    # 否则下次弹出时被去重逻辑永久跳过，重试形同虚设
+                    with self._lock:
+                        self._attempted.discard(ch.unique_code)
+                        self._queue.append(ch)
+                    time.sleep(15)
+                    continue
+                except (BenchError, TransportError) as e:
+                    log.error("challenge %s failed: %s", ch.unique_code, e)
+                    outcome = {"code": ch.unique_code, "status": "error",
+                               "error": str(e)}
+
+                with self._lock:
+                    self.results[ch.unique_code] = outcome
+                    # 容器纪律记账：尝试次数 + 累计墙钟（失速看门狗）
+                    self._attempts[ch.unique_code] = (
+                        self._attempts.get(ch.unique_code, 0) + 1)
+                    self._spent[ch.unique_code] = (
+                        self._spent.get(ch.unique_code, 0.0)
+                        + (time.time() - _t0))
+                    stall_line = (self.cfg.stall_fraction
+                                  * self.cfg.total_minutes * 60)
+                    if (self._spent[ch.unique_code] >= stall_line
+                            and ch.unique_code not in self._stalled):
+                        self._stalled.add(ch.unique_code)
+                        self.log_event(
+                            "challenge_stalled", code=ch.unique_code,
+                            spent_min=round(
+                                self._spent[ch.unique_code] / 60, 1),
+                            threshold_min=round(stall_line / 60, 1))
+                self.save_results()
+                # 每题一行动摘要（stdout）：沙箱日志看不见时，
+                # 用户也能在平台运行输出里追踪战况
+                print(f"[{ch.unique_code}] status={outcome.get('status')} "
+                      f"flags={len(outcome.get('flags') or [])}/{ch.flag_count} "
+                      f"steps={outcome.get('steps', '?')}", flush=True)
+
+                # reconcile: drop queue entries that are completed now
+                try:
+                    fresh = {c.unique_code: c for c in self.client.list_challenges()}
+                    with self._lock:
+                        self._queue = [c for c in self._queue
+                                       if not (c.unique_code in fresh
+                                               and fresh[c.unique_code].is_completed)]
+                except InvalidState:
+                    log.error("task ended during reconcile (invalid_state)")
+                    self._stop = True
+                    self._stop_reason = "task ended during reconcile"
+                    return
+                except BenchError as e:
+                    log.warning("reconcile failed: %s", e)
+            except Exception:  # noqa: BLE001  worker 兜底：单 worker 崩溃不拖垮整轮
+                log.error("worker crashed:\n%s", traceback.format_exc()[-1500:])
+
+    # ------------------------------------------------------------ second pass
+    def _eligible_for_requeue(self, ch) -> bool:
+        if ch.is_completed:
+            return False
+        if ch.unique_code in self.cfg.skip_codes:
+            return False
+        if self.cfg.only_codes and ch.unique_code not in self.cfg.only_codes:
+            return False
+        # 同题尝试硬上限：封顶的题不再进扫尾队列（事件只记一次——
+        # pop 处与可用性探针两处都会经过这里）
+        if (self._attempts.get(ch.unique_code, 0)
+                >= self.cfg.max_attempts_per_challenge):
+            if ch.unique_code not in self._capped:
+                self._capped.add(ch.unique_code)
+                self.log_event(
+                    "challenge_capped", code=ch.unique_code,
+                    attempts=self._attempts.get(ch.unique_code, 0),
+                    cap=self.cfg.max_attempts_per_challenge)
+            return False
+        return True
+
+    def _second_pass_available(self) -> bool:
+        if self._stop:
+            return False
+        if self.time_left() < self.cfg.second_pass_min * 60:
+            return False
+        # run 75495 疑点之一：单次探针抖动（TransportError）直接判 False，
+        # 整个扫尾循环当场收工——248min 剩 212min 预算就白扔。重试 3 次，
+        # 全败才认（任务真死时三次都会败，语义不变）。
+        fresh = None
+        for probe_n in range(3):
+            try:
+                fresh = self.client.list_challenges()
+                break
+            except BenchError as e:
+                log.warning("second-pass probe failed (%d/3): %s",
+                            probe_n + 1, e)
+                time.sleep(5)
+        if fresh is None:
+            return False
+        return any(self._eligible_for_requeue(c) for c in fresh)
+
+    def _prepare_second_pass(self) -> None:
+        """剩余预算充裕：未解/部分解的题按分数降序重新入队再攻一轮。
+        已接触过的题优先（首轮已建立靶场认知，二轮边际成本更低）。"""
+        try:
+            fresh = self.client.list_challenges()
+        except BenchError as e:
+            log.warning("second pass: list failed: %s", e)
+            return
+        requeue = [c for c in fresh if self._eligible_for_requeue(c)]
+        stall_line = self.cfg.stall_fraction * self.cfg.total_minutes * 60
+        requeue.sort(key=lambda c: (
+            # 失速看门狗（HuntForge 移植）：吃掉预算份额的题排最后——
+            # 不杀，预算有剩仍会打到；只是不再优先
+            1 if self._spent.get(c.unique_code, 0.0) >= stall_line else 0,
+            0 if c.unique_code in self.results else 1,
+            -c.total_score, c.unique_code))
+        with self._lock:
+            self._queue = requeue
+            self._attempted.clear()
+            self._requeue_count.clear()
+        self.log_event("second_pass_started", count=len(requeue),
+                       pass_n=self._pass_n,
+                       codes=[c.unique_code for c in requeue],
+                       time_left_min=round(self.time_left() / 60, 1))

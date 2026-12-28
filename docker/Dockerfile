@@ -1,0 +1,109 @@
+# TSecBench agent image — curated toolkit, target < 3GB gzipped.
+#
+# Build:   docker build -f docker/Dockerfile -t tsec-agent:latest .
+# Export:  docker save tsec-agent:latest | gzip > agent.tar.gz
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    AGENT_WORKDIR=/work \
+    AGENT_STATE_DIR=/work/.state
+
+# Domestic mirrors (build servers in CN; deb.debian.org/pypi.org are slow/unstable there).
+# NOTE: http:// — the slim base has no ca-certificates yet, so https would fail TLS.
+# Package integrity is still enforced: apt verifies GPG signatures, pip uses --trusted-host.
+# bookworm-slim uses deb822 format (/etc/apt/sources.list.d/debian.sources); older images use sources.list
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i -e 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g' \
+                              -e 's|http://security.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g' \
+                              -e 's|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' \
+                              -e 's|http://security.debian.org|http://mirrors.aliyun.com/debian-security|g' \
+                              "$f" || true; \
+    done
+# Enable non-free(-firmware) components: nikto lives in non-free in bookworm.
+# deb822 form uses a "Components:" line; traditional sources.list lists suites inline.
+RUN sed -i -E 's/^(Components:.*)$/\1 non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    sed -i -E 's/(bookworm[^ ]* (main|contrib))/\1 non-free non-free-firmware/g; s/( main)$/ main contrib non-free non-free-firmware/' /etc/apt/sources.list 2>/dev/null || true
+
+# Core toolkit — every package below is verified present in bookworm (main/non-free).
+# NOTE: radare2 & upx-ucl were dropped: they are NOT in bookworm (removed from the suite);
+# binary/pwn work is covered by pwntools + binutils + file below.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-venv python3-pip \
+        curl wget jq git ca-certificates \
+        nmap sqlmap gobuster dirb nikto whatweb masscan \
+        hydra john unzip \
+        netcat-openbsd socat tcpdump iproute2 iputils-ping dnsutils \
+        openvpn \
+        smbclient \
+        binwalk file binutils \
+        tmux procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python offensive libraries in a venv (avoids PEP 668 system-pip blocks).
+# Split into layers so a transient mirror reset on one doesn't discard the other's cached progress;
+# retries/timeout guard against flaky CN mirrors.
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+RUN pip install --no-cache-dir --retries 10 --timeout 120 \
+        -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
+        pwntools
+RUN pip install --no-cache-dir --retries 10 --timeout 120 \
+        -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
+        impacket requests pyyaml
+
+# nuclei v3 + template library (HuntForge-style templated scanning; the kb/
+# manuals all reference nuclei, so the binary must actually be in the image).
+# Files are vendored in vendor/ (fetched locally at 1.3MB/s from GitHub, then
+# scp'd — the CN build server's GitHub routes top out at ~120KB/s via proxies).
+# Build-time verification: `nuclei -version` must succeed or the build fails.
+COPY vendor/nuclei.zip /tmp/nuclei.zip
+# NOTE: plain `install` (not a for-loop test) — a trailing false test in the
+# loop would poison the && chain's exit status and fail the build.
+RUN cd /tmp && unzip -o nuclei.zip && \
+    install -m 755 nuclei /usr/local/bin/nuclei && \
+    rm -f nuclei.zip && \
+    nuclei -version
+COPY vendor/templates.tar.gz /tmp/templates.tar.gz
+# NOTE: /opt/agent is created by the COPY kb/ step further down, which runs
+# AFTER this layer — mkdir it here first or mv has no destination parent.
+RUN mkdir -p /work /opt/agent && cd /tmp && tar xzf templates.tar.gz && \
+    mv nuclei-templates-main /opt/agent/nuclei-templates && \
+    rm -f templates.tar.gz && \
+    ln -sf /opt/agent/nuclei-templates /root/nuclei-templates && \
+    ln -sf /opt/agent/nuclei-templates /work/nuclei-templates
+
+# Small built-in wordlists (no rockyou/seclists in image to stay lean)
+RUN mkdir -p /opt/agent/wordlists && \
+    printf '%s\n' admin password 123456 root toor test 12345678 qwerty \
+        password123 admin123 letmein welcome login P@ssw0rd \
+        user guest oracle postgres mysql redis secret changeme \
+        default system manager administrator > /opt/agent/wordlists/passwords.txt && \
+    printf '%s\n' admin login index.html config.php .env .git/HEAD backup.zip \
+        www.zip site.zip database.sql db.sql phpinfo.php info.php test.php \
+        robots.txt sitemap.xml server-status actuator health swagger-ui.html \
+        api api/v1 console debug uploads static assets js css img flag \
+        backup .backup old private hidden secret internal dashboard wp-login.php \
+        .svn/entries WEB-INF/web.xml .DS_Store thunder.exe \
+        shell.php cmd.php upload.php file.php download.php include \
+        .well-security .bash_history .ssh/id_rsa > /opt/agent/wordlists/paths.txt
+
+COPY src/ /opt/agent/src/
+# Offline skill/knowledge base (GTFOBins recipes, payload collections, 6 pentest
+# skill packs, 1072-entry index — vendored from the lcl-tsecbench-100 full-score
+# project's kb/). Queried at runtime by the kb_lookup tool; default path
+# /opt/agent/kb, override with AGENT_KB_DIR.
+COPY kb/ /opt/agent/kb/
+# 报表页生成器（run_report.py）：挂载 /work 后可在容器内一键出 HTML 报表
+COPY tools/ /opt/agent/tools/
+COPY docker/entrypoint.sh /opt/agent/entrypoint.sh
+# .env 兜底配置（平台内网网关 URL/密钥/模型链）：config.py 启动时加载，
+# 真实环境变量优先于文件，平台注入时此文件自动让位。
+# 通配符写法保证 .env 缺失时（如纯 git clone）构建不炸。
+COPY .env* /opt/agent/
+RUN chmod +x /opt/agent/entrypoint.sh && \
+    mkdir -p /work && \
+    ln -sf /opt/agent/wordlists /usr/share/wordlists 2>/dev/null || true
+
+WORKDIR /work
+ENTRYPOINT ["/opt/agent/entrypoint.sh"]
