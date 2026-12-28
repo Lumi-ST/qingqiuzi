@@ -270,6 +270,19 @@ class Driver:
             log.warning("signal %s received; shutting down gracefully", signum)
             self._stop = True
             self._stop_reason = f"signal {signum}"
+            # 专家 review（三轮）：只置 _stop 不够。solver 若卡在一条最长
+            # 600s 的 shell 或一次 LLM 调用里，要等它返回才会检查
+            # _abandoned()（solver_thread.join 在 _solve_challenge 里）。
+            # 所以同时弃疗所有在飞 solver + 击杀活跃子进程；新题与 recovery
+            # 由 _stop 挡住（见 run 主循环与 recovery 判据）。
+            with self._lock:
+                pending = list(self._abandons.values())
+            for _ev in pending:
+                _ev.set()
+            try:
+                self.executor.kill_active()
+            except Exception:  # noqa: BLE001
+                pass
         for s in (signal.SIGINT, signal.SIGTERM):
             try:
                 signal.signal(s, handler)
@@ -941,7 +954,10 @@ class Driver:
         #   stop→start 重启全新靶场环境即可恢复；启停均幂等、可重试）
         # 预算硬上限：recovery 不超过本题剩余预算（deadline），也不超过全局剩余时间
         recover_budget = min(600.0, self.time_left(), max(0.0, deadline - time.time()))
-        if outcome["status"] != "solved" and recover_budget > 0 and self.time_left() > 120:
+        # not self._stop：收到平台 stop 信号后不再进 recovery/驾驶舱——
+        # 收尾时间要留给 close 在飞容器 + 落盘，而不是再开一轮攻击。
+        if (outcome["status"] != "solved" and recover_budget > 0
+                and self.time_left() > 120 and not self._stop):
             try:
                 self._close_with_retry(code)
                 time.sleep(3)
@@ -1049,8 +1065,16 @@ class Driver:
         playbook，人人共享，扫它会偏置所有题向同一批角色。
         """
         n = max(2, min(3, self.cfg.cockpit_routes))
-        # 并行语义：墙钟 ≈ 单路预算（路线同时跑），不逐路累加
-        route_budget = max(60.0, min(budget_s, 420.0))
+        # 并行语义：墙钟 ≈ 单路预算（路线同时跑），不逐路累加。
+        # 专家 review（三轮）：budget_s 是 recover_budget，而重启容器+探活已经
+        # 吃掉一部分时间——不拿本题 deadline 的剩余墙钟封顶，路线会跑过本题
+        # deadline 几十秒。
+        _left = max(0.0, self.deadline_ts - CLEANUP_RESERVE_S - time.time())
+        route_budget = max(30.0, min(budget_s, 420.0, _left))
+        # 统一绝对截止：所有路线共用一个截止时刻，join 取剩余值——旧码每路
+        # 都等满 route_budget+grace，n 路串行叠加，整体越过本题 deadline。
+        route_deadline = min(time.time() + route_budget,
+                             self.deadline_ts - CLEANUP_RESERVE_S)
         steps = max(20, self.cfg.max_steps_per_challenge // 2)
         # 角色池指纹选角（planner 派专家）：题面/探针/账本信号决定
         # 上哪几位专家；无信号时与旧三路线默认兼容（inject-data + access-auth）
@@ -1078,7 +1102,7 @@ class Driver:
                                     model_override=model_ovr,
                                     stop_check=lambda: self._stop)
                     box["report"] = solver.solve(
-                        ch, addrs, knowledge, time.time() + route_budget,
+                        ch, addrs, knowledge, route_deadline,
                         steps, probe_note=probe_note, pre_recon=pre_recon,
                         seed_note=_route_seed(rno, spec))
                 except Exception:  # noqa: BLE001
@@ -1095,7 +1119,9 @@ class Driver:
 
         contracts: list = []
         for (t, abandon, spec), box in zip(threads, boxes):
-            t.join(timeout=route_budget + SOLVER_GRACE_S)
+            # 取到统一绝对截止的剩余值，而不是每路都等满一份完整预算
+            t.join(timeout=max(1.0, route_deadline - time.time()
+                               + SOLVER_GRACE_S))
             if t.is_alive():
                 # per-route 看门狗：只 abandon 不 kill_active——共享 session
                 # 会误杀兄弟路线的前台进程（主 solver 独享 session 时才杀）
@@ -1402,6 +1428,16 @@ class Driver:
                     log.error("challenge %s failed: %s", ch.unique_code, e)
                     outcome = {"code": ch.unique_code, "status": "error",
                                "error": str(e)}
+                finally:
+                    # 专家 review（三轮）：按题清掉 http cookie 罐 + 保活 TCP
+                    # socket。平台 IP 只在 start/close 之间有效、可能被下一题
+                    # 复用——不清则上一题登录态串到新题，长跑还会积累指向已
+                    # 关闭容器的 socket。放 finally 是因为上面有三条出口
+                    # （正常返回 / 重入队 continue / 平台报错）。
+                    try:
+                        self.executor.close_session(ch.unique_code)
+                    except Exception:  # noqa: BLE001
+                        pass
 
                 with self._lock:
                     prev = self.results.get(ch.unique_code)

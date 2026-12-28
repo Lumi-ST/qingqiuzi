@@ -126,7 +126,12 @@ class LLMClient:
         if not self.models:
             raise LLMError("no models configured")
         chain = list(self.models)
-        if model and model not in chain:
+        if model:
+            # 专家 review（三轮）：覆盖模型已在链中但不在首位时也要置顶——
+            # "单次升级覆盖"的语义就是这一跳优先用它，链整体仍作兜底。
+            # 旧码 `model not in chain` 才插队，已配置过的升级模型反而排不上。
+            if model in chain:
+                chain.remove(model)
             chain.insert(0, model)
         last_err: Exception | None = None
         for mdl in chain:
@@ -248,6 +253,9 @@ class LLMClient:
     def _chat_once_no_tools(self, model: str, messages: list,
                             temperature: float, max_tokens: int,
                             _doubled: bool = False) -> dict:
+        # 专家 review（三轮）：无工具降级路径原先不计数，summary 的 calls
+        # 在网关不支持 tools 时系统性偏小。与 _chat_once 同口径计一次。
+        self.calls += 1
         payload = {
             "model": model,
             "messages": messages,

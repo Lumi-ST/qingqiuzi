@@ -36,7 +36,14 @@ class ToolTests(unittest.TestCase):
         self.ex.shell(f"cd {d}")
         self.assertEqual(self.ex.cwd, os.path.realpath(d))
         out = self.ex.shell("pwd")
-        self.assertIn(os.path.realpath(d), out)
+        # 专家 review（三轮）：MSYS bash 的 pwd 打印 /c/Users/… 而 Python 给
+        # C:/Users/… ——同一目录的两种拼法。双形式都算命中，别在 Windows 上
+        # 因为路径表示差异假阴性。
+        real = os.path.realpath(d).replace("\\", "/")
+        msys = ("/" + real[0].lower() + real[1:].replace(":", "", 1)
+                if len(real) > 1 and real[1] == ":" else real)
+        self.assertTrue(real in out or msys in out,
+                        f"pwd={out!r} expected {real!r} or {msys!r}")
 
     @requires_bash
     def test_shell_timeout(self):

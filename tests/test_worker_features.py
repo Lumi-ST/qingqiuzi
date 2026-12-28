@@ -135,6 +135,46 @@ class HttpCookies(unittest.TestCase):
         finally:
             server.shutdown()
 
+    def test_cookie_jars_isolated_per_session_and_cleared(self):
+        """专家 review（三轮）：平台 IP 只在 start/close 之间有效、可能被
+        下一题复用——cookie 罐按 (session, netloc) 键控 + 按题 close_session
+        清理，上一题的登录态不许串到新题。"""
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/set":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "sid=abc; Path=/")
+                    body = b"set"
+                else:
+                    self.send_response(200)
+                    body = (self.headers.get("Cookie") or "(none)").encode()
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            work, state = _tmpdirs()
+            ex = ToolExecutor(work, state)
+            url = f"http://127.0.0.1:{port}"
+            ex.http(url=url + "/set", session="cA")        # A 题登录
+            # 同一主机、另一题：不该带着 A 的登录态
+            self.assertIn("(none)", ex.http(url=url + "/echo", session="cB"))
+            self.assertIn("sid=abc",                        # A 自己的还在
+                          ex.http(url=url + "/echo", session="cA"))
+            self.assertEqual(len(ex._cookie_jars), 2)
+            ex.close_session("cA")                          # 按题收尾
+            self.assertEqual(len(ex._cookie_jars), 1)
+            self.assertIn("(none)", ex.http(url=url + "/echo", session="cA"))
+            ex.shutdown_background()
+        finally:
+            server.shutdown()
+
 
 # ----------------------------------------------------------- adaptive hint
 class RecordingLLM:
@@ -1174,6 +1214,86 @@ class MultiFlagRegression(unittest.TestCase):
             self.assertIn("flag{wrong}", fc.submitted)  # 主 solver 交了错旗
         finally:
             self._clean()
+
+
+class _CountingLLM:
+    """前 n_bad 轮交同一面旗，之后收工；记录被调次数。"""
+
+    def __init__(self, flag: str, bad_turns: int = 2):
+        self.flag = flag
+        self.bad_turns = bad_turns
+        self.n = 0
+
+    def chat(self, messages, tools=None, **kw):
+        self.n += 1
+        if self.n <= self.bad_turns:
+            return {"role": "assistant", "content": "",
+                    "tool_calls": [{"id": f"x{self.n}", "type": "function",
+                                    "function": {
+                                        "name": "report_flag",
+                                        "arguments": json.dumps(
+                                            {"flag": self.flag})}}]}
+        return {"role": "assistant", "content": "done", "tool_calls": []}
+
+
+class RoundThreeFixes(unittest.TestCase):
+    """专家 review（三轮）：残缺 tool_call 不击穿 solve / duplicate 三态。"""
+
+    def _ex(self):
+        work, state = _tmpdirs()
+        ex = ToolExecutor(work, state)
+        ex.on_report_flag = lambda code, flag: {"correct": True}
+        return ex
+
+    def test_malformed_tool_call_does_not_crash_solve(self):
+        ex = self._ex()
+        try:
+            class BadTC:
+                def __init__(self):
+                    self.n = 0
+
+                def chat(self, messages, tools=None, **kw):
+                    self.n += 1
+                    if self.n == 1:
+                        # 网关怪癖：一条缺 function、一条 function 不是 dict
+                        return {"role": "assistant", "content": "",
+                                "tool_calls": [{"id": "bad1"},
+                                               {"id": "bad2",
+                                                "function": "not-a-dict"}]}
+                    return {"role": "assistant", "content": "done",
+                            "tool_calls": []}
+
+            llm = BadTC()
+            ch = Challenge(unique_code="c1", flag_count=1)
+            solver = Solver(llm, ex, "c1")
+            with mock.patch("time.sleep"):
+                # 旧码：tc["function"]["name"] 整段在 try 之外，KeyError/
+                # TypeError 一路抛出 solve -> driver 记 solver_crash、白烧预算
+                solver.solve(ch, ["127.0.0.1:9"], "", time.time() + 90, 6)
+            # 坏条目被跳过并回 tool error，工具循环继续 -> 还有下一轮
+            self.assertGreaterEqual(llm.n, 2)
+        finally:
+            ex.shutdown_background()
+
+    def test_duplicate_flag_counts_as_accepted_not_rejected(self):
+        ex = self._ex()
+        seq = [{"correct": True},
+               {"correct": False, "duplicate": True,
+                "note": "already counted; do not resubmit"}]
+        ex.on_report_flag = lambda code, flag: seq.pop(0) if seq else {"correct": True}
+        try:
+            llm = _CountingLLM("flag{same}", bad_turns=2)
+            # flag_count=2：单旗即停语义下 1/1 会 break，两轮才测得到 duplicate
+            ch = Challenge(unique_code="c1", flag_count=2)
+            solver = Solver(llm, ex, "c1")
+            with mock.patch("time.sleep"):
+                solver.solve(ch, ["127.0.0.1:9"], "", time.time() + 90, 8)
+            self.assertIn("flag{same}", solver.flags_accepted)
+            # 旧码：duplicate 无 error 字段 -> 落进 rejected 分支，停旗判据
+            # 看不见这面旗（并行路线重复提交时会一直重打）
+            self.assertEqual(solver.flags_rejected, [])
+        finally:
+            ex.shutdown_background()
 
 
 if __name__ == "__main__":

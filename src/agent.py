@@ -611,32 +611,44 @@ class Solver:
             quiet_rounds = 0
 
             for tc in tool_calls:
-                name = tc["function"]["name"]
-                if self._abandoned():
-                    break   # watchdog 已放弃：不再启动新的工具调用
-                # 云端网关怪癖：arguments 可能已是 dict、可能带脏字符
-                # （前后缀/未转义），逐级抢救，别让整个工具调用报废
-                raw_args = tc["function"].get("arguments")
+                # 专家 review（三轮）：网关可能回缺 function、或 function 不是
+                # dict 的 tool_call——name/arguments 的取用原本整段在 try 之外，
+                # 一条坏条目就把整次 solve 炸成 solver_crash、白烧本题预算。
+                # 单条解析包进 try：坏条目跳过并回一条 tool error 喂回模型。
                 args: dict = {}
-                if isinstance(raw_args, dict):
-                    args = raw_args
-                else:
-                    try:
-                        args = json.loads(raw_args or "{}")
-                    except (json.JSONDecodeError, TypeError):
-                        s = str(raw_args or "")
-                        i, j = s.find("{"), s.rfind("}")
-                        if 0 <= i < j:
-                            try:
-                                args = json.loads(s[i:j + 1])
-                            except json.JSONDecodeError:
-                                args = {}
                 try:
-                    result = self._dispatch(name, args, ch)
-                except Exception as e:  # noqa: BLE001
-                    # 工具异常绝不击穿 solve：转成文本结果喂回模型，让模型自行调整
-                    self.log.error("tool %s crashed: %s", name, e)
-                    result = f"tool error: {type(e).__name__}: {e}"
+                    name = tc["function"]["name"]
+                except (KeyError, TypeError, AttributeError) as e:
+                    name = ""
+                    self.log.warning("malformed tool_call (%s): %r",
+                                     type(e).__name__, tc)
+                    result = (f"tool error: malformed tool_call "
+                              f"({type(e).__name__}) — skipped")
+                else:
+                    if self._abandoned():
+                        break   # watchdog 已放弃：不再启动新的工具调用
+                    # 云端网关怪癖：arguments 可能已是 dict、可能带脏字符
+                    # （前后缀/未转义），逐级抢救，别让整个工具调用报废
+                    raw_args = tc["function"].get("arguments")
+                    if isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        try:
+                            args = json.loads(raw_args or "{}")
+                        except (json.JSONDecodeError, TypeError):
+                            s = str(raw_args or "")
+                            i, j = s.find("{"), s.rfind("}")
+                            if 0 <= i < j:
+                                try:
+                                    args = json.loads(s[i:j + 1])
+                                except json.JSONDecodeError:
+                                    args = {}
+                    try:
+                        result = self._dispatch(name, args, ch)
+                    except Exception as e:  # noqa: BLE001
+                        # 工具异常绝不击穿 solve：转成文本结果喂回模型
+                        self.log.error("tool %s crashed: %s", name, e)
+                        result = f"tool error: {type(e).__name__}: {e}"
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{self.steps}"),
@@ -829,7 +841,8 @@ class Solver:
             return ex.http(method=args.get("method", "GET"), url=args.get("url", ""),
                            headers=args.get("headers"), body=args.get("body", ""),
                            timeout=int(args.get("timeout") or 20),
-                           follow_redirects=bool(args.get("follow_redirects", True)))
+                           follow_redirects=bool(args.get("follow_redirects", True)),
+                           session=s)
         if name == "tcp":
             return ex.tcp(str(args.get("host", "")), args.get("port"),
                           str(args.get("payload", "")),
@@ -859,13 +872,22 @@ class Solver:
             if not flag:
                 return "empty flag"
             verdict = ex.on_report_flag(self.code, flag) if ex.on_report_flag else {"error": "not wired"}
-            if isinstance(verdict, dict) and verdict.get("correct"):
-                if flag not in self.flags_accepted:
-                    self.flags_accepted.append(flag)
-                    self._last_new_info_step = self.steps   # 拿旗 = 强信息增益
-            elif isinstance(verdict, dict) and verdict.get("error") is None:
-                if flag not in self.flags_rejected:
-                    self.flags_rejected.append(flag)
+            # 专家 review（三轮）：三态分明，别把"已计过分"和"演练"记成判错。
+            #   correct   -> 真收下；
+            #   duplicate -> 平台已计过分（并行路线/重复提交）：视同收下，
+            #                停旗判据要看得见这面旗，否则会一直重打；
+            #   dry_run   -> 演练模式不真提交：不计对错也不算判错；
+            #   其余（error is None）-> 平台明确判错，记进 rejected 供换向量。
+            if isinstance(verdict, dict):
+                if verdict.get("correct") or verdict.get("duplicate"):
+                    if flag not in self.flags_accepted:
+                        self.flags_accepted.append(flag)
+                        self._last_new_info_step = self.steps  # 拿旗 = 强信息增益
+                elif verdict.get("dry_run"):
+                    pass
+                elif verdict.get("error") is None:
+                    if flag not in self.flags_rejected:
+                        self.flags_rejected.append(flag)
             return json.dumps(verdict, ensure_ascii=False) if isinstance(verdict, dict) else str(verdict)
         return f"unknown tool: {name}"
 

@@ -24,3 +24,4 @@ server-creds*
 .cnt.sh
 .ghq*.sh
 .gitlog.sh
+run_local.sh

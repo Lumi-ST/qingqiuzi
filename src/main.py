@@ -22,7 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import Config  # noqa: E402
+from config import Config, _load_env_file  # noqa: E402
 
 
 def setup_logging(state_dir: str):
@@ -37,7 +37,11 @@ def setup_logging(state_dir: str):
 
 
 def main() -> int:
-    # 日志先于配置：from_env 会加载 .env 并记录来源，这些信息要能被看到
+    # 日志先于配置：from_env 会加载 .env 并记录来源，这些信息要能被看到。
+    # 但日志目录本身也受 .env 的 AGENT_STATE_DIR 影响（专家 review 三轮）——
+    # 先跑一遍 _load_env_file()（幂等：已存在的环境变量优先）把该键取出来再建
+    # logger；from_env 随后重跑同一次加载并照常记录来源，两不耽误。
+    _load_env_file()
     setup_logging(os.environ.get("AGENT_STATE_DIR", "").strip() or "/work/.state")
     cfg = Config.from_env()
     log = logging.getLogger("main")

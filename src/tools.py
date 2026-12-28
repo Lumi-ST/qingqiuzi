@@ -268,9 +268,11 @@ class ToolExecutor:
         self._kb_index: tuple[str | None, list] | None = None
         # CVE 直达层缓存（与 kb 索引共用锁；AGENT_KB_DIR 变化自动重建）
         self._cve_cache: tuple[str | None, list] | None = None
-        # --- http cookie 会话（按靶机 host 键控）---
+        # --- http cookie 会话（按 (session, 靶机 host) 键控）---
         # web 题常见"先登录再访问内页"的会话链；无 cookie 会在登录后断链。
-        self._cookie_jars: dict = {}           # netloc -> CookieJar
+        # 键含 session：平台 IP 只在 start/close 之间有效、且可能被下一题
+        # 复用，纯 netloc 键会让上一题的登录态串到新题（close_session 清理）。
+        self._cookie_jars: dict = {}           # (session, netloc) -> CookieJar
         self._cookies_lock = threading.Lock()
         # --- 原始 TCP 会话（f1 协议题移植）---
         # 协议题（EchoDeck:1337、Baudline:1515 这类非 HTTP 端口）需要
@@ -300,9 +302,15 @@ class ToolExecutor:
         return self._cwds.get(session) or self._cwds.get("", self.workdir)
 
     def _resolve(self, path: str, session: str) -> str:
-        """相对路径按 session 的 cwd 解析（并行时各题互不串味）。"""
+        """相对路径按 session 的 cwd 解析（并行时各题互不串味）。
+
+        专家 review（三轮）：Python 3.13 的 Windows 上 os.path.isabs("/opt/…")
+        返回 False（无驱动器前缀就不算绝对），受保护路径于是被拼成 C:/opt/…
+        ——_check_path 的字面前缀检查看到的是拼后串，/opt/agent 保护失效。
+        以 "/" 起头即视为绝对路径，原样交回。
+        """
         path = path or ""
-        if os.path.isabs(path):
+        if os.path.isabs(path) or path.startswith("/"):
             return path
         return os.path.join(self._cwd_for(session), path)
 
@@ -453,7 +461,8 @@ class ToolExecutor:
 
     # ------------------------------------------------------------------- http
     def http(self, method: str = "GET", url: str = "", headers: dict | None = None,
-             body: str = "", timeout: int = 20, follow_redirects: bool = True) -> str:
+             body: str = "", timeout: int = 20, follow_redirects: bool = True,
+             session: str = "") -> str:
         if not url:
             return "(missing url)"
         if not re.match(r"^https?://", url):
@@ -470,13 +479,16 @@ class ToolExecutor:
             def redirect_request(self, req, fp, code, msg, headers_, newurl):
                 return None
 
-        # cookie 会话：按靶机 host 键控，登录态跨调用保持（web 题会话链）
+        # cookie 会话：按 (session, 靶机 host) 键控——登录态跨调用保持
+        # （web 题会话链），但跨题不串味：平台 IP 只在 start/close 之间有效、
+        # 可能被下一题复用，纯 netloc 键会把上一题的登录态漏进来。
         netloc = urllib.parse.urlparse(url).netloc
+        ckey = (session or "_", netloc)
         with self._cookies_lock:
-            jar = self._cookie_jars.get(netloc)
+            jar = self._cookie_jars.get(ckey)
             if jar is None:
                 jar = http.cookiejar.CookieJar()
-                self._cookie_jars[netloc] = jar
+                self._cookie_jars[ckey] = jar
         handlers = [urllib.request.HTTPCookieProcessor(jar)]
         if not follow_redirects:
             handlers.append(NoRedirect())
@@ -973,6 +985,28 @@ class ToolExecutor:
                 for j, _e in entries:
                     self._bg.pop(j, None)
         self._kill_bg_procs([(j, e[0]) for j, e in entries])
+
+    def close_session(self, session: str) -> None:
+        """按题收尾：丢掉该 session 的 http cookie 罐 + 保活 TCP socket。
+
+        平台 IP 只在 start/close 之间有效、可能被下一题复用——不在此清理，
+        上一题的登录态会串到新题、容器重启后还带着旧 cookie；_tcp_sessions
+        原本只在全进程 shutdown 时关闭，长跑会积累指向已关闭容器的 socket。
+        driver 在每道题解完（含异常/重入队路径）按 code 调一次。
+        """
+        if not session:
+            return
+        with self._cookies_lock:
+            for k in [k for k in self._cookie_jars if k[0] == session]:
+                self._cookie_jars.pop(k, None)
+        with self._tcp_lock:
+            keys = [k for k in self._tcp_sessions if k[2] == session]
+            socks = [self._tcp_sessions.pop(k) for k in keys]
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def shutdown_background(self, grace: float = BG_SHUTDOWN_GRACE_S) -> None:
         """优雅退出：停掉 reap 线程，对残留后台任务 terminate -> kill -> wait，
