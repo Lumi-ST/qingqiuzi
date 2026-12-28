@@ -805,7 +805,11 @@ class Solver:
                                         "flag-shaped string harvested from your "
                                         "tool output: `" + tok + "` -> "
                                         + str(res)[:160]})
-            if ch.remaining_flags and len(self.flags_accepted) >= ch.remaining_flags:
+            # 专家 review（二轮）#2：与停旗判据同口径——基线 + 本次收数
+            # vs 平台总旗数。实时 remaining_flags 会被 _report_flag 写回扣小，
+            # 2 旗题收 1 面就 remaining=1 → 1>=1 提前 break，第二面不再提交。
+            if (ch.flag_count or 0) > 0 and (
+                    self._flags_baseline + len(self.flags_accepted)) >= ch.flag_count:
                 break
         if sent:
             self.log.info("hail-mary: auto-submitted %d harvested candidate(s) "

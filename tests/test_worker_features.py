@@ -1041,5 +1041,140 @@ class TestArmorPierce(unittest.TestCase):
             self.assertIsNone(_REFUSAL_RE.search(ok), ok)
 
 
+# ------------------------------------------------- multi-flag regressions
+class PartialTwoFlagLLM:
+    """conv 1（主 solve）交错旗；conv 2（recovery）交 flag{a}。"""
+
+    def __init__(self):
+        self.n = 0
+        self.conv = 0
+
+    def chat(self, messages, tools=None, **kw):
+        if (str(messages[1].get("content", "")).startswith("Start on challenge")
+                and not any(m.get("role") == "tool" for m in messages[2:])):
+            self.conv += 1
+            self.n = 0
+        self.n += 1
+        flag = "flag{wrong}" if self.conv <= 1 else "flag{a}"
+        if self.n % 2 == 1:
+            return {"role": "assistant", "content": "",
+                    "tool_calls": [{"id": f"c{self.conv}_{self.n}",
+                                    "type": "function",
+                                    "function": {"name": "report_flag",
+                                                 "arguments": json.dumps(
+                                                     {"flag": flag})}}]}
+        return {"role": "assistant", "content": "done", "tool_calls": []}
+
+
+class TwoFlagClient:
+    """2 旗题：flag{a}/flag{b} 为正，按去重后的正确旗数回报进度。"""
+
+    def __init__(self):
+        self.ch = Challenge(unique_code="c1", flag_count=2, total_score=100)
+        self.submitted: list = []
+        self.correct_flags: list = []
+
+    def list_challenges(self):
+        return [self.ch]
+
+    def start_challenge(self, code):
+        return StartResult(code, ["127.0.0.1:9302"])
+
+    def submit_flag(self, code, flag):
+        self.submitted.append(flag)
+        ok = flag in ("flag{a}", "flag{b}")
+        if ok and flag not in self.correct_flags:
+            self.correct_flags.append(flag)
+        n = len(self.correct_flags)
+        return SubmitResult(ok, 100 if ok else 0, 100 * n if ok else 0,
+                            n, 2,
+                            self.correct_flags.index(flag) if ok else None)
+
+    def close_challenge(self, code):
+        return True
+
+    def get_hint(self, code):
+        return None
+
+
+class MultiFlagRegression(unittest.TestCase):
+    """专家 review（二轮）#2 + recovery 合并判定：多旗题一律用
+    "基线 + 本次收数 >= flag_count" 口径，不再拿被 _report_flag 写回
+    扣小的实时 remaining_flags 与本趟收数比较。"""
+
+    _ENV_KEYS = ["BENCHMARK_BASE_URL", "BENCHMARK_TOKEN", "AGENT_API_KEY",
+                 "AGENT_WORKDIR", "AGENT_STATE_DIR", "AGENT_TOTAL_MINUTES",
+                 "AGENT_PER_CHALLENGE_MIN", "AGENT_PER_CHALLENGE_MAX",
+                 "AGENT_MAX_STEPS", "AGENT_ADAPTIVE_HINT",
+                 "AGENT_LLM_PREFLIGHT", "AGENT_COCKPIT_ROUTES"]
+
+    def _clean(self):
+        for k in self._ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def test_hail_mary_submits_every_flag_on_multiflag(self):
+        work, state = _tmpdirs()
+        ex = ToolExecutor(work, state)
+        ch = Challenge(unique_code="c1", flag_count=2)
+
+        def on_flag(code, flag):
+            # 模拟 driver 写回：收下即扣小 remaining_flags
+            ch.correct_flag_count += 1
+            return {"correct": True, "awarded": 100,
+                    "cumulative_score": 100,
+                    "progress": f"{ch.correct_flag_count}/2"}
+
+        ex.on_report_flag = on_flag
+        try:
+            class QuietLLM:
+                def chat(self, messages, tools=None, **kw):
+                    return {"role": "assistant", "content": "done",
+                            "tool_calls": []}
+
+            solver = Solver(QuietLLM(), ex, "c1")
+            solver._flags_baseline = 0
+            solver._harvested = ["flag{one}", "flag{two}"]
+            solver._hail_mary(ch, [])
+            # 旧码：第一面收下后 remaining=1、accepted=1 -> 1>=1 提前 break，
+            # 第二面不提交。新码：(0+1)>=2 不成立 -> 继续 -> 两面都交。
+            self.assertEqual(solver.auto_submits, 2)
+            self.assertIn("flag{one}", solver.flags_accepted)
+            self.assertIn("flag{two}", solver.flags_accepted)
+        finally:
+            ex.shutdown_background()
+
+    def test_recovery_one_of_two_flags_is_partial_not_solved(self):
+        # 2 旗题：主 solver 交错旗（0 收），recovery 收 1 面 -> 应判 partial。
+        # 旧码拿实时 remaining_flags（收 1 后=1）比：1>=1 误判 solved。
+        # TOTAL=10 < second_pass 门槛 -> 不触发二轮，聚焦 recovery 合并判定。
+        work, state = _tmpdirs()
+        os.environ.update({
+            "BENCHMARK_BASE_URL": "http://127.0.0.1:1",
+            "BENCHMARK_TOKEN": "test-token",
+            "AGENT_API_KEY": "test-key",
+            "AGENT_WORKDIR": work,
+            "AGENT_STATE_DIR": state,
+            "AGENT_TOTAL_MINUTES": "10",
+            "AGENT_PER_CHALLENGE_MIN": "2",
+            "AGENT_PER_CHALLENGE_MAX": "5",
+            "AGENT_MAX_STEPS": "4",
+            "AGENT_ADAPTIVE_HINT": "0",
+            "AGENT_LLM_PREFLIGHT": "0",
+            "AGENT_COCKPIT_ROUTES": "1",   # 单发 recovery，聚焦合并判定
+        })
+        fc = TwoFlagClient()
+        drv = Driver(Config.from_env(), llm=PartialTwoFlagLLM())
+        drv.client = fc
+        try:
+            with mock.patch("time.sleep"):
+                rc = drv.run()
+            self.assertEqual(rc, 0)
+            self.assertEqual(drv.results["c1"]["status"], "partial")
+            self.assertIn("flag{a}", fc.submitted)      # recovery 确实收了 1 面
+            self.assertIn("flag{wrong}", fc.submitted)  # 主 solver 交了错旗
+        finally:
+            self._clean()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

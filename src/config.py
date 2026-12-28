@@ -196,4 +196,7 @@ class Config:
             self.parallel = 1
         # 驾驶舱路线数软夹逼（不报 problem：0/1 是合法的旧版语义）
         self.cockpit_routes = max(0, min(3, self.cockpit_routes))
+        # 专家 review（二轮）小项 b：AGENT_MODELS 漏配不进 problems——driver
+        # 见到非空 problems 直接 return 2，会打挂注入假 llm 的测试（它们不读
+        # models）。空链的判死落在 preflight（fail-closed，见 driver 预检段）。
         return problems

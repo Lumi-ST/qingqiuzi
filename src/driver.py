@@ -191,7 +191,12 @@ class Driver:
         self._stop = False
         self._stop_reason = ""   # 停机原因：CSV 看不出退出路径，这里留痕
         self._active_code: str | None = None
-        self._active_ch = None
+        # 专家 review（二轮）#3：单槽 _active_ch 在 parallel=3 下被三个 worker
+        # 互相覆盖，只有最后一个 unique_code 匹配、写回时有时无 → 多旗状态
+        # 判定随机化。改成按 code 索引：各 worker 各写各键，无竞态。
+        self._active_chs: dict = {}
+        # 每趟解题入口快照的"还差几面旗"（status 判定口径，见 _solve_challenge）
+        self._pass_need: dict = {}
         # 槽位治理：start 成功但未成功 close 的 code（close 失败会泄漏活跃槽位，
         # 平台上限 3 道；槽位满时先回收这些泄漏容器再重试 start）
         self._leaked: set = set()
@@ -343,8 +348,8 @@ class Driver:
                 # 专家 review #1：把平台计数写回 ch，让 solver 的
                 # remaining_flags 在 solve 内部实时（否则多旗题收旗后 ch
                 # 陈旧、停旗/推退判据失效）。
-                _ach = getattr(self, "_active_ch", None)
-                if _ach is not None and _ach.unique_code == code:
+                _ach = self._active_chs.get(code)
+                if _ach is not None:
                     _ach.correct_flag_count = res.correct_flag_count
                 # 阴招·flag 形态学习器：收下样本，后续题对齐形态
                 with self._lock:
@@ -369,8 +374,8 @@ class Driver:
                                flag=vf[:80], correct=res2.correct,
                                awarded=res2.awarded)
                 if res2.correct:
-                    _ach = getattr(self, "_active_ch", None)
-                    if _ach is not None and _ach.unique_code == code:
+                    _ach = self._active_chs.get(code)
+                    if _ach is not None:
                         _ach.correct_flag_count = res2.correct_flag_count
                     with self._lock:
                         if vf not in self._accepted_flags:
@@ -600,17 +605,11 @@ class Driver:
     def _notes_text(self, code: str) -> str:
         """读取 solver 留下的跨尝试笔记（截断防 prompt 爆炸）。
 
-        专家 review #7：shell 的 cd 会改 session cwd，模型 cd 走后写的
-        notes_<code>.md 落在子目录、不在 workdir 根——只读根目录就丢。
-        先读根目录，落空则 rglob 找最新的一份。"""
+        专家 review（二轮）小项 a：根目录与子目录统一按 mtime 取最新——
+        原先"先读根目录、落空才 rglob"，根目录有旧版 + cd 后子目录有新版
+        时会返回旧版。`**/` 可匹配零层目录，单次 rglob 即覆盖根目录。"""
         import glob as _glob
         fname = f"notes_{code}.md"
-        p = os.path.join(self.executor.workdir, fname)
-        try:
-            with open(p, encoding="utf-8") as fh:
-                return fh.read()[:3000]
-        except OSError:
-            pass
         try:
             cands = [c for c in _glob.glob(
                 os.path.join(self.executor.workdir, "**", fname),
@@ -660,7 +659,13 @@ class Driver:
     def _solve_challenge(self, ch, remaining_count: int = 1) -> dict:
         code = ch.unique_code
         self._active_code = code
-        self._active_ch = ch
+        self._active_chs[code] = ch
+        # 专家 review（二轮）#1：status 判定要在入口快照"还差几面"——
+        # _report_flag 会实时写回 ch.correct_flag_count，拿实时 remaining_flags
+        # 和本趟收数比会把 2 旗题收 1 面误判成 solved。快照后全趟用这个口径，
+        # 与 solver 停旗判据（baseline + 收数 >= flag_count）等价。
+        need = ch.remaining_flags
+        self._pass_need[code] = need
         # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining），
         # 再被 per_challenge_min/max 夹住：早解的题少占，晚解的题有保底
         budget = self._per_challenge_budget(max(1, remaining_count))
@@ -858,7 +863,7 @@ class Driver:
             with self._lock:
                 self._auto_submits += int(report.get("auto_submits") or 0)
             outcome["status"] = ("solved" if ch.flag_count and
-                                 len(outcome["flags"]) >= ch.remaining_flags
+                                 len(outcome["flags"]) >= need
                                  else "partial")
         with self._lock:
             self._abandons.pop(code, None)
@@ -946,8 +951,8 @@ class Driver:
                                 report2 = {"flags_accepted": []}
                             merged = list(dict.fromkeys(outcome["flags"] + report2["flags_accepted"]))
                             outcome["flags"] = merged
-                            # 完成判定统一用 remaining_flags 口径（与主流程一致）
-                            if len(merged) >= ch.remaining_flags:
+                            # 完成判定统一用入口快照 need 口径（与主流程一致）
+                            if len(merged) >= need:
                                 outcome["status"] = "solved"
             except BenchError as e:
                 self.log_event("restart_failed", code=code, error=str(e))
@@ -1065,8 +1070,9 @@ class Driver:
             self._auto_submits += sum(
                 int((box.get("report") or {}).get("auto_submits") or 0)
                 for box in boxes)
-        # 完成判定统一用 remaining_flags 口径（与主流程/旧版 recovery 一致）
-        if len(merged) >= ch.remaining_flags:
+        # 完成判定统一用入口快照 need 口径（与主流程/recovery 一致）
+        _need = self._pass_need.get(code, ch.remaining_flags)
+        if len(merged) >= _need:
             outcome["status"] = "solved"
 
     # ------------------------------------------------------------------ run
@@ -1112,6 +1118,13 @@ class Driver:
                 log.warning("LLM preflight FAILED: %s — check AGENT_API_BASE / "
                             "AGENT_API_KEY / AGENT_MODELS and network (VPN?)", e)
                 print(f"[preflight] llm=FAILED: {str(e)[:120]}", flush=True)
+                # 专家 review（二轮）小项 b：空模型链（AGENT_MODELS 漏配）在
+                # chat() 里零候选直接上抛。与 auth 失败同样 fail-closed，
+                # 别拿整场预算把全部题空转关闭。
+                if not self.cfg.models:
+                    self._write_summary(
+                        self._early_summary("preflight_no_models"))
+                    return 2
             # 工具调用能力检查：带 tools 请求，看 tool_calls 回不回得来。
             # 回不来 = 网关/模型不支持函数调用格式，text-to-tool 围栏兜底成为主力。
             try:

@@ -5,17 +5,22 @@ __pycache__/
 *.tar.gz
 *.tar
 *.tgz
-.env
+# 平台配对的 .env 带真 key/网关，不入库；模板 .env.example 入库
+.env*
+!.env.example
 server-creds*
-# local scratch (mirror/commit helpers — never part of the repo)
+# local scratch (mirror/commit/build helpers — never part of the repo)
 .cmsg*.txt
 .chain.sh
 .diffcheck.sh
 .scrub*.ps1
-.suite.sh
+.suite*.sh
 .ship*.sh
 .msgfix.sed
 .greplog.sh
 .dbg*.py
-.suite*.sh
 .chk.py
+.build.sh
+.cnt.sh
+.ghq*.sh
+.gitlog.sh

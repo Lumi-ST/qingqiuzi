@@ -287,5 +287,52 @@ class PlatformSemantics(unittest.TestCase):
                 code: [] for code in mock_platform.CHALLENGES}
 
 
+class ActiveChWriteback(unittest.TestCase):
+    """专家 review（二轮）#1/#3：_report_flag 经 _active_chs（按 code 索引）
+    把平台计数写回 ch.correct_flag_count；并行 worker 下各写各的、互不覆盖
+    （旧版单槽 _active_ch 会被后登记的 worker 冲掉，写回时有时无）。"""
+
+    _ENV_KEYS = ["BENCHMARK_BASE_URL", "BENCHMARK_TOKEN", "AGENT_API_KEY",
+                 "AGENT_WORKDIR", "AGENT_STATE_DIR", "AGENT_TOTAL_MINUTES",
+                 "AGENT_PER_CHALLENGE_MIN", "AGENT_PER_CHALLENGE_MAX",
+                 "AGENT_MAX_STEPS", "AGENT_PARALLEL", "AGENT_LLM_PREFLIGHT"]
+
+    def _clean(self):
+        for k in self._ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def test_report_flag_writes_back_to_active_ch(self):
+        fc = FakeClient()
+        fc.submit_result = SubmitResult(True, 100, 100, 1, 2, 0)   # 1/2
+        drv = _make_driver(fc)
+        ch = _ch("c1", flag_count=2)
+        drv._active_chs["c1"] = ch
+        try:
+            verdict = drv._report_flag("c1", "flag{x}")
+            self.assertTrue(verdict["correct"])
+            self.assertEqual(ch.correct_flag_count, 1)    # 写回发生
+            self.assertEqual(ch.remaining_flags, 1)       # 属性随之缩小
+        finally:
+            self._clean()
+
+    def test_active_chs_isolated_per_code_under_parallel(self):
+        fc = FakeClient()
+        fc.submit_result = SubmitResult(True, 100, 100, 1, 2, 0)
+        drv = _make_driver(fc)
+        chA = _ch("cA", flag_count=2)
+        chB = _ch("cB", flag_count=3)
+        # 模拟并行：两个 worker 各登记各的 ch（旧版单槽会互相覆盖）
+        drv._active_chs["cA"] = chA
+        drv._active_chs["cB"] = chB
+        try:
+            drv._report_flag("cA", "flag{a}")
+            self.assertEqual(chA.correct_flag_count, 1)
+            self.assertEqual(chB.correct_flag_count, 0)    # B 不受 A 影响
+            self.assertEqual(chA.remaining_flags, 1)
+            self.assertEqual(chB.remaining_flags, 3)
+        finally:
+            self._clean()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
