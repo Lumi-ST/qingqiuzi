@@ -18,7 +18,7 @@ to move from "foothold" to "flag in hand". **Loaded on every challenge.**
 - **Binary/media**: `strings -el <binary>`, EXIF (`exiftool`, `identify -verbose`),
   stego (zsteg/binwalk), pcap streams (`tcpdump -r`, `strings pcap`), zip/rar
   comments, PNG appended data (binwalk).
-- **After every privilege升 or new host**: re-run this checklist — multi-flag
+- **After every privilege escalation or new host**: re-run this checklist — multi-flag
   challenges hide later flags behind earlier wins.
 
 ## From vuln to shell — stabilize, then hunt
@@ -49,7 +49,7 @@ scan — curl/mysql/redis it from inside; unauth panels and old daemons hide fla
 
 ## Discipline
 - Flag shapes you learn feed the flag-shape learner; credential lines feed the
-  vault — write both into the notes ledger (ASSETS/FACTS), they出下一个题.
+  vault — write both into the notes ledger (ASSETS/FACTS), then move to the next challenge.
 - **Near-miss discipline**: a rejected flag is a signal, not garbage — record
   WHERE it came from (which output line), then dig one level deeper into that
   line (deeper path/param/host). Reformatting the same token and resubmitting

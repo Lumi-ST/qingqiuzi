@@ -222,7 +222,7 @@ class TestCveMatch(unittest.TestCase):
             ex.shutdown_background()
 
     def test_real_db_fingerprint(self):
-        """仓库 kb 回退路径（无 AGENT_KB_DIR）：真实 87 条指纹。"""
+        """仓库 kb 回退路径（无 AGENT_KB_DIR）：真实 88 条指纹。"""
         os.environ.pop("AGENT_KB_DIR", None)
         ex = self._ex()
         try:

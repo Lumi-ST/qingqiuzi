@@ -254,13 +254,15 @@ def _fmt_challenge(ch, addrs: list) -> str:
 class Solver:
     def __init__(self, llm, executor, code: str, logger=None,
                  abandon_event=None, hint_provider=None, temperature: float = 0.2,
-                 model_override: str = "", stop_check=None):
+                 model_override: str = "", stop_check=None,
+                 hint_frac: float = 0.4):
         self.llm = llm
         self.ex = executor
         self.code = code
         self.log = logger or log
         self.temperature = temperature   # 二轮/recovery 调高以换攻击多样性
         self.model_override = model_override  # 升级模型：非空时优先于配置链
+        self.hint_frac = hint_frac        # 卡壳取 hint 的步数阈值（driver 按难度注入）
         # 阴招·天胡扫射：工具输出里见过的 flag 形状 token 全部记账，
         # solve 收尾时未提交过的自动提交（错误猜测免费，裁决替弱模型说话）
         self._harvested: list = []
@@ -268,6 +270,7 @@ class Solver:
         self.auto_submits = 0
         self.flags_accepted: list[str] = []
         self.flags_rejected: list[str] = []
+        self._flags_baseline = 0   # 跨 solve 旗子基线（solve() 开头快照）
         self.steps = 0
         self._last_new_info_step = 0
         # 反鬼打墙 / 链式 nudge 状态（每次 solve() 重新初始化）
@@ -403,9 +406,11 @@ class Solver:
             count += len(t)
         kept_tail = [m for t in tail_turns for m in t]
         head_turns = turns[:len(turns) - len(tail_turns)]
-        # 头部里只保留含 flag{ 的轮次（整轮保留，保证 tool 配对完整）
+        # 头部里只保留含 flag 形状 token 的轮次（整轮保留，保证 tool 配对
+        # 完整）。用 FLAG_RE 而非字面 "flag{"：FLAG{}/自定义前缀的 flag
+        # 上下文同样要留下（专家 review 缺陷 #8）。
         kept_head = [m for t in head_turns
-                     if any("flag{" in str(x.get("content", "")) for x in t)
+                     if any(FLAG_RE.search(str(x.get("content", ""))) for x in t)
                      for m in t]
         if not head_turns:
             return [system] + kept_tail
@@ -425,6 +430,10 @@ class Solver:
         self.steps = 0
         self.flags_accepted = []
         self.flags_rejected = []
+        # 专家 review #1：跨 solve 的旗子基线——本次 solve 开始前平台已收
+        # 的旗数（correct_flag_count）。停旗/推退判据 = 基线 + 本次接受，
+        # 不依赖 driver 在 solve 内刷新 ch（测试的 fake ex 也不刷新）。
+        self._flags_baseline = ch.correct_flag_count or 0
         messages = [{"role": "system",
                      "content": self.build_system_prompt(ch, addrs, knowledge,
                                                          probe_note)}]
@@ -462,22 +471,27 @@ class Solver:
             if self._abandoned():
                 self.log.warning("solver %s abandoned by watchdog", self.code)
                 break
-            # 缺陷 #6：命中即停全部探测——旗子集齐就别让模型
-            # 继续烧步数（他们 ai-demo 命中后重复提交 56 次；我们 run 75495
-            # 的 Vatworks 双旗后连喷 6 发同族）。剩余槽位让给下一题，
-            # 循环外的 hail-mary 兜底照旧（集齐时它也不喷）。
-            if ((ch.flag_count or 0) > 0
-                    and len(self.flags_accepted) >= ch.flag_count):
-                self.log.info("solver %s: %d/%d flags accepted; stopping",
-                              self.code, len(self.flags_accepted), ch.flag_count)
+            # 缺陷 #6 + 专家 review #1：命中即停全部探测——旗子集齐就别让
+            # 模型继续烧步数。判据 = 基线 + 本次接受 ≥ flag_count：基线在
+            # solve 开头从 ch.correct_flag_count 快照（跨 solve 累计），
+            # 不用本次 solve 的 flags_accepted——多旗题上一轮已收 1/2、
+            # 本轮收下第 2 旗时 len(flags_accepted)=1 < 2 会漏停白烧步数。
+            if (ch.flag_count or 0) > 0 and (
+                    self._flags_baseline + len(self.flags_accepted)) >= ch.flag_count:
+                self.log.info("solver %s: %d/%d flags collected; stopping",
+                              self.code,
+                              self._flags_baseline + len(self.flags_accepted),
+                              ch.flag_count)
                 break
             self.steps += 1
-            # 卡壳取 hint（自适应）：烧掉 40% 步数预算仍无任何 flag 被接受
-            # 时取一次平台提示注入上下文。hint 可能为空（官方文档 §5.3：
-            # 为空时扣分比例为 0），所以"卡壳才取"几乎零成本。
+            # 卡壳取 hint（自适应）：烧掉 hint_frac 步数预算仍无任何 flag 被
+            # 接受时取一次平台提示注入上下文。hint 可能为空（官方文档 §5.3：
+            # 为空时扣分比例为 0），所以"卡壳才取"几乎零成本。hint_frac 由
+            # driver 按难度注入（hard 0.25 / medium 0.4 / easy 0.55）——
+            # hard 优先拿外部输入（专家 review #9）。
             if (self._hint_provider is not None and not self._hint_fetched
                     and not self.flags_accepted
-                    and self.steps >= max(3, int(max_steps * 0.4))):
+                    and self.steps >= max(3, int(max_steps * self.hint_frac))):
                 self._hint_fetched = True
                 try:
                     hint = self._hint_provider()
@@ -570,14 +584,16 @@ class Solver:
                 # 细节 4 移植（goal_met 从工具集解绑）：槽位是平台的，
                 # 不是模型的——旗子没集齐且预算宽裕（<75% 步数）时，第 2 轮
                 # 安静不许走人，发"最后推退"；第 3 轮才放行。
-                # 多旗尾巴（run 75495 教训）：拿首旗后模型安静、只剩
-                # hail-mary（≤6 token）兜底——所以"还要不要打"按 flag_count
-                # 判，不按"有没有旗"判。
-                want_more = ((ch.flag_count or 0) > len(self.flags_accepted)
+                # 多旗尾巴（run 75495 教训 + 专家 review #1）：拿首旗后模型
+                # 安静、只剩 hail-mary 兜底——"还要不要打"按
+                # 基线 + 本次收数 < flag_count 判（跨 solve 累计），
+                # 不按本次 flags_accepted。
+                want_more = ((self._flags_baseline + len(self.flags_accepted)
+                              < (ch.flag_count or 0))
                              and self.steps < max_steps * 0.75)
                 if not want_more or quiet_rounds >= 3:
                     break
-                have = len(self.flags_accepted)
+                have = self._flags_baseline + len(self.flags_accepted)
                 need = ch.flag_count or 0
                 messages.append({"role": "user",
                                  "content": f"[system] Last call: you are going "
@@ -765,10 +781,10 @@ class Solver:
         自动提交——错误猜测不扣分、duplicate 幂等，弱模型自己没注意到旗子，
         也让平台裁决替它把话说完。模型已提交过的不重复。"""
         sent = 0
-        # 旗子集齐：不喷了（#6 同族——run 75495 命中率分母
-        # 被 hail-mary 灌水，答错虽免费但白烧 API 调用与注意力）。
-        if ((ch.flag_count or 0) > 0
-                and len(self.flags_accepted) >= ch.flag_count):
+        # 旗子集齐：不喷了（#6 同族 + 专家 review #1——run 75495 命中率分母
+        # 被 hail-mary 灌水）。判据同主循环：基线 + 本次收数。
+        if (ch.flag_count or 0) > 0 and (
+                self._flags_baseline + len(self.flags_accepted)) >= ch.flag_count:
             return
         for tok in self._harvested:
             if sent >= limit:

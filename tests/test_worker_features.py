@@ -209,6 +209,39 @@ class AdaptiveHint(unittest.TestCase):
         finally:
             ex.shutdown_background()
 
+    def test_hint_frac_difficulty_tilt(self):
+        # 专家 review #9：hint 卡壳阈值按难度倾斜——hard 优先拿外部输入。
+        # 账本承诺"use_hint 时按难度倾斜、测试钉住"，在此兑现。
+        from driver import Driver
+        hard = Challenge(unique_code="h", flag_count=1, difficulty="hard")
+        med = Challenge(unique_code="m", flag_count=1, difficulty="medium")
+        easy = Challenge(unique_code="e", flag_count=1, difficulty="easy")
+        self.assertEqual(Driver._hint_frac(None, hard), 0.25)
+        self.assertEqual(Driver._hint_frac(None, med), 0.4)
+        self.assertEqual(Driver._hint_frac(None, easy), 0.55)
+
+    def test_hard_fetches_hint_earlier(self):
+        # 行为级钉住：hard（hint_frac=0.25）比默认（0.4）更早取 hint。
+        work, state = _tmpdirs()
+        ex = ToolExecutor(work, state)
+        try:
+            ch = Challenge(unique_code="c1", flag_count=1, difficulty="hard")
+            box: dict = {}
+
+            def provider():
+                box["step"] = box["solver"].steps
+                return "h"
+
+            solver = Solver(RecordingLLM(), ex, "c1",
+                            hint_provider=provider, hint_frac=0.25)
+            box["solver"] = solver
+            with mock.patch("time.sleep"):
+                solver.solve(ch, ["127.0.0.1:9"], "", time.time() + 30, 10)
+            # 10×0.25=2.5 -> max(3, 2)=3：hard 在第 3 步取 hint（默认要第 4 步）
+            self.assertEqual(box.get("step"), 3)
+        finally:
+            ex.shutdown_background()
+
 
 # -------------------------------------------------------------- second pass
 class SecondPassLLM:

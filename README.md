@@ -40,8 +40,8 @@ AGENT_DRY_RUN=1 python3 src/main.py
 | `AGENT_API_KEY` | 模型网关密钥 | 必填 |
 | `AGENT_API_BASE` | OpenAI 兼容端点 | 必填 |
 | `AGENT_MODELS` | 回退链（逗号分隔） | 必填 |
-| `AGENT_TOTAL_MINUTES` | 总预算（分钟） | 460 |
-| `AGENT_PARALLEL` | 并行题数（平台上限 3） | 3 |
+| `AGENT_TOTAL_MINUTES` | 总预算（分钟） | 350 |
+| `AGENT_PARALLEL` | 并行题数（平台上限 3） | 1 |
 | `AGENT_COCKPIT_ROUTES` | 驾驶舱路线数 | 2 |
 | `AGENT_ESCALATE_MODEL` | recovery/路线一升级模型 | 落回链 |
 

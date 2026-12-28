@@ -110,9 +110,10 @@ class SkillRoutingTest(unittest.TestCase):
         from knowledge import load_knowledge
         kb = load_knowledge(_FakeChallenge(
             description="web sql pivot cloud waf crypto pwn binary"))
-        # base + flaghunt + at most 3 dimension playbooks.
+        # base + flaghunt + cve（常驻）+ 至多 3 本维度手册 = 6 本封顶。
+        # 描述命中 7 个维度，cap 生效只留 3 本——否则会是 3+7=10 本。
         heads = sum(1 for ln in kb.splitlines() if ln.startswith("# "))
-        self.assertLessEqual(heads, 5)
+        self.assertLessEqual(heads, 6)
 
 
 if __name__ == "__main__":

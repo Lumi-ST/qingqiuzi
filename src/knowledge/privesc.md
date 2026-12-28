@@ -49,4 +49,4 @@ ls -ld /etc/passwd; grep -v ':x:' /etc/passwd | head; systemctl list-units --typ
   vectors, don't stop at the first success or first failure).
 - After root: sweep `/root`, `/root/.ssh/`, `/etc/shadow`, other homes, and the
   config dirs — the next hop's credentials usually live there. Feed them to
-  the vault; they出下一个题.
+  the vault; then move to the next challenge.

@@ -379,6 +379,42 @@ knowledge 只喂 playbook 不喂选角。
 - **SHA-256 之坑**：服务器 git 2.53 建 SHA-1 仓库，GitHub 接收端只认
   SHA-256——SHA-1 重放重建四 commit（树 + 消息 faithful），推送成功。
 
+### 专家 review 分诊批（外部 review 逐条验真后全修）
+
+一份外部 review 列了 9 条代码缺陷 + 6 条配置疑点。**先对着代码逐条验：
+9/9 真、配置 5 真 1 半真**，全修并跑绿（159 tests OK）。
+
+- **多旗停旗**：停旗/推退/hail-mary 三处判据从"本次 solve 收了几枚"改成
+  "solve 开头的平台已收数（基线快照）+ 本次收数"。多旗题上一轮收 1/2、
+  本轮收第 2 枚时旧判据 `1 < 2` 漏停、白烧步数。driver 收旗时把平台
+  `correct_flag_count` 写回题目对象；同时**保住收旗更多的那一轮结果**——
+  否则扫尾重解的一轮空跑会把驾驶舱契约一起抹掉。这两个测试诉求相反
+  （一个要"解出后别重解"、一个要"预算够就重解"），验出来是闸放错了
+  地方，最终落在写 results 处而不是选题处。
+- **recovery 饿死**：主 solver 吃满 deadline 时 `recover_budget=0`、整个
+  recovery 被跳过。改为预留 ~20%（夹 45s~240s）给 recovery/驾驶舱。
+- **pre_recon 断链**：recovery solver 与每条驾驶舱路线都拿不到自动侦察
+  结论（只有首攻拿了）。补齐三处。
+- **cve_match**：cve_db 注释明写 patterns 是"指纹正则列表"，实现却是子串
+  匹配——`a6` 命中 `a6b2`。改词边界（尾字符非字母者免尾边界，保住
+  `ecology/` 这类前缀）。payload 只输出 method+path，headers/data 全丢、
+  `{target}` 没人替换；现在一并给出并用侦察文本里抽到的目标替换。
+- **AGENT_PARALLEL**：>4 时 append 进 problems，driver 见非空 problems
+  直接 return 2——**写错一个数就启动即死**。改静默夹到 3。
+- **notes 漂移**：shell 的 cd 改 session cwd，模型 cd 走后写的
+  `notes_<code>.md` 落在子目录，只读 workdir 根就丢。落空则 rglob 取最新。
+- **历史裁剪**：字面 `"flag{"` 匹配 → FLAG_RE（`FLAG{}`/自定义前缀同样留）。
+- **hint 倾斜**：卡壳取 hint 的阈值写死 40%。改为按难度注入
+  （hard 0.25 / medium 0.4 / easy 0.55）+ 两条测试钉住。上面"测试钉住"
+  的旧账这轮才真正兑现。
+- **缺失手册**：知识路由把 pwn 词指向 `pwn.md`，而仓库里没这个文件
+  （OSError 静默跳过）。补写内存破坏手册（pwntools/ROP/format/heap/
+  shellcode；r2 不在镜像里，故用 objdump）。
+- **配置/文档**：Dockerfile 只烤 `.env.example`（tar 不带密钥，兑现
+  credential-free）；run_local 补传 5 个漏掉的 AGENT_* 变量；README
+  默认值列对齐 config 实默认；base.md CVE 数 87→88；三处中英混排笔误；
+  .gitignore 收本地草稿点文件。
+
 ### 待办（v0.2+）
 
 - [ ] retester 独立复核（冠军系统：提交后第二双眼睛验 flag）

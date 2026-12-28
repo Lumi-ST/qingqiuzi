@@ -52,7 +52,7 @@ RUN pip install --no-cache-dir --retries 10 --timeout 120 \
         -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
         impacket requests pyyaml
 
-# nuclei v3 + template library (HuntForge-style templated scanning; the kb/
+# nuclei v3 + template library (templated scanning; the kb/
 # manuals all reference nuclei, so the binary must actually be in the image).
 # Files are vendored in vendor/ (fetched locally at 1.3MB/s from GitHub, then
 # scp'd — the CN build server's GitHub routes top out at ~120KB/s via proxies).
@@ -97,10 +97,10 @@ COPY kb/ /opt/agent/kb/
 # 报表页生成器（run_report.py）：挂载 /work 后可在容器内一键出 HTML 报表
 COPY tools/ /opt/agent/tools/
 COPY docker/entrypoint.sh /opt/agent/entrypoint.sh
-# .env 兜底配置（平台内网网关 URL/密钥/模型链）：config.py 启动时加载，
-# 真实环境变量优先于文件，平台注入时此文件自动让位。
-# 通配符写法保证 .env 缺失时（如纯 git clone）构建不炸。
-COPY .env* /opt/agent/
+# 配置兜底：只烤 .env.example（模板，无密钥）——真实 .env 由平台配对挂载
+# /work/.env（优先级更高）或 run_local 的 -e 注入，tar 包本身不带密钥
+# （config.py "credential-free by design"）。显式文件名保证缺失时构建不炸。
+COPY .env.example /opt/agent/.env.example
 RUN chmod +x /opt/agent/entrypoint.sh && \
     mkdir -p /work && \
     ln -sf /opt/agent/wordlists /usr/share/wordlists 2>/dev/null || true

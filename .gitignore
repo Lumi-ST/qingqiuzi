@@ -7,3 +7,15 @@ __pycache__/
 *.tgz
 .env
 server-creds*
+# local scratch (mirror/commit helpers — never part of the repo)
+.cmsg*.txt
+.chain.sh
+.diffcheck.sh
+.scrub*.ps1
+.suite.sh
+.ship*.sh
+.msgfix.sed
+.greplog.sh
+.dbg*.py
+.suite*.sh
+.chk.py

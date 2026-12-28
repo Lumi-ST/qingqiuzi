@@ -187,9 +187,11 @@ class Config:
             problems.append("BENCHMARK_TOKEN is not set")
         if not self.api_key:
             problems.append("AGENT_API_KEY is not set")
-        if self.parallel > 4:
-            problems.append("AGENT_PARALLEL above 4; clamping to 4")
-            self.parallel = 4
+        # 专家 review #6：clamp 不是 problem——写进 problems 会让 driver
+        # 看到非空 problems 直接 return 2（启动即死）。静默夹到平台上限 3
+        # （run 75495 实证，见 parallel 字段注释）。
+        if self.parallel > 3:
+            self.parallel = 3
         if self.parallel < 1:
             self.parallel = 1
         # 驾驶舱路线数软夹逼（不报 problem：0/1 是合法的旧版语义）

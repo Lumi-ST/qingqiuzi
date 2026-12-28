@@ -191,6 +191,7 @@ class Driver:
         self._stop = False
         self._stop_reason = ""   # 停机原因：CSV 看不出退出路径，这里留痕
         self._active_code: str | None = None
+        self._active_ch = None
         # 槽位治理：start 成功但未成功 close 的 code（close 失败会泄漏活跃槽位，
         # 平台上限 3 道；槽位满时先回收这些泄漏容器再重试 start）
         self._leaked: set = set()
@@ -339,6 +340,12 @@ class Driver:
                            awarded=res.awarded,
                            progress=verdict["progress"])
             if res.correct:
+                # 专家 review #1：把平台计数写回 ch，让 solver 的
+                # remaining_flags 在 solve 内部实时（否则多旗题收旗后 ch
+                # 陈旧、停旗/推退判据失效）。
+                _ach = getattr(self, "_active_ch", None)
+                if _ach is not None and _ach.unique_code == code:
+                    _ach.correct_flag_count = res.correct_flag_count
                 # 阴招·flag 形态学习器：收下样本，后续题对齐形态
                 with self._lock:
                     if flag not in self._accepted_flags:
@@ -362,6 +369,9 @@ class Driver:
                                flag=vf[:80], correct=res2.correct,
                                awarded=res2.awarded)
                 if res2.correct:
+                    _ach = getattr(self, "_active_ch", None)
+                    if _ach is not None and _ach.unique_code == code:
+                        _ach.correct_flag_count = res2.correct_flag_count
                     with self._lock:
                         if vf not in self._accepted_flags:
                             self._accepted_flags.append(vf)
@@ -438,6 +448,12 @@ class Driver:
                 and (ch.difficulty or "").lower() == "hard"):
             return self.cfg.escalate_model
         return ""
+
+    def _hint_frac(self, ch) -> float:
+        """专家 review #9：hint 卡壳阈值按难度倾斜——hard 题更早取 hint
+        （外部输入对难题最值钱），easy/medium 顺延。"""
+        return {"hard": 0.25, "medium": 0.4}.get(
+            (ch.difficulty or "").lower(), 0.55)
 
     # ------------------------------------------------------------- scheduling
     def _priority(self, ch) -> tuple:
@@ -582,13 +598,30 @@ class Driver:
         return "\n\n".join(parts)
 
     def _notes_text(self, code: str) -> str:
-        """读取 solver 留下的跨尝试笔记（截断防 prompt 爆炸）。"""
-        p = os.path.join(self.executor.workdir, f"notes_{code}.md")
+        """读取 solver 留下的跨尝试笔记（截断防 prompt 爆炸）。
+
+        专家 review #7：shell 的 cd 会改 session cwd，模型 cd 走后写的
+        notes_<code>.md 落在子目录、不在 workdir 根——只读根目录就丢。
+        先读根目录，落空则 rglob 找最新的一份。"""
+        import glob as _glob
+        fname = f"notes_{code}.md"
+        p = os.path.join(self.executor.workdir, fname)
         try:
             with open(p, encoding="utf-8") as fh:
                 return fh.read()[:3000]
         except OSError:
-            return ""
+            pass
+        try:
+            cands = [c for c in _glob.glob(
+                os.path.join(self.executor.workdir, "**", fname),
+                recursive=True) if os.path.isfile(c)]
+            if cands:
+                newest = max(cands, key=os.path.getmtime)
+                with open(newest, encoding="utf-8") as fh:
+                    return fh.read()[:3000]
+        except OSError:
+            pass
+        return ""
 
     def _archive_skill(self, code: str, outcome: dict) -> None:
         """解出的题蒸馏成 digest 供后续题借鉴（经验归档移植）。
@@ -627,10 +660,17 @@ class Driver:
     def _solve_challenge(self, ch, remaining_count: int = 1) -> dict:
         code = ch.unique_code
         self._active_code = code
+        self._active_ch = ch
         # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining），
         # 再被 per_challenge_min/max 夹住：早解的题少占，晚解的题有保底
         budget = self._per_challenge_budget(max(1, remaining_count))
         deadline = time.time() + budget
+        # 专家 review #2：给 recovery/驾驶舱预留一片预算——主 solver 若把
+        # deadline 吃满，deadline - now <= 0 会让 recover_budget=0、整个
+        # recovery 被跳过。预留 ~20%（夹 45s~240s）：主 solver 用
+        # solve_deadline，recovery 用满 deadline。
+        recover_reserve = min(240.0, max(45.0, budget * 0.2))
+        solve_deadline = deadline - recover_reserve
         outcome = {"code": code, "flags": [], "status": "unknown",
                    "attempts": 0}
 
@@ -781,13 +821,14 @@ class Driver:
                         hint_provider=_fetch_hint if adaptive else None,
                         temperature=solver_temp,
                         model_override=model_override,
+                        hint_frac=self._hint_frac(ch),
                         stop_check=lambda: self._stop)
         result_box: dict = {}
 
         def _run_solver():
             try:
                 result_box["report"] = solver.solve(
-                    ch, addrs, knowledge, deadline,
+                    ch, addrs, knowledge, solve_deadline,
                     self.cfg.max_steps_per_challenge, probe_note=probe_note,
                     pre_recon=recon)
             except Exception:  # noqa: BLE001
@@ -879,7 +920,8 @@ class Driver:
                         if routes_n >= 2:
                             self._cockpit_fanout(ch, code, addrs2, knowledge,
                                                  notes_now, probe_note2,
-                                                 outcome, recover_budget)
+                                                 outcome, recover_budget,
+                                                 pre_recon=recon)
                         else:
                             # recovery = auditor 第二生命：升级模型（AGENT_ESCALATE_MODEL，
                             # 配置则优先于回退链）+ 更高温度换攻击多样性 + auditor 种子
@@ -888,12 +930,14 @@ class Driver:
                                              hint_provider=_fetch_hint if adaptive else None,
                                              temperature=0.7,
                                              model_override=self.cfg.escalate_model,
+                                             hint_frac=self._hint_frac(ch),
                                              stop_check=lambda: self._stop)
                             deadline2 = time.time() + recover_budget
                             try:
                                 report2 = solver2.solve(ch, addrs2, knowledge, deadline2,
                                                         max(20, self.cfg.max_steps_per_challenge // 2),
                                                         probe_note=probe_note2,
+                                                        pre_recon=recon,
                                                         seed_note=AUDITOR_NOTE)
                             except Exception:  # noqa: BLE001
                                 # recovery 阶段 solver 崩溃（含不可恢复 LLM 错误）不拖垮整个 run
@@ -934,7 +978,7 @@ class Driver:
     # ------------------------------------------------------------ cockpit
     def _cockpit_fanout(self, ch, code: str, addrs: list, knowledge: str,
                         notes_text: str, probe_note: str, outcome: dict,
-                        budget_s: float) -> None:
+                        budget_s: float, pre_recon: str = "") -> None:
         """驾驶舱委派（模式 A 移植 + 角色池选角）。
 
         前提（调用方已满足）：主 solver 打满本次预算没拿旗 / 靶场已重启
@@ -977,7 +1021,7 @@ class Driver:
                                     stop_check=lambda: self._stop)
                     box["report"] = solver.solve(
                         ch, addrs, knowledge, time.time() + route_budget,
-                        steps, probe_note=probe_note,
+                        steps, probe_note=probe_note, pre_recon=pre_recon,
                         seed_note=_route_seed(rno, spec))
                 except Exception:  # noqa: BLE001
                     box["error"] = traceback.format_exc()[-1200:]
@@ -1294,6 +1338,16 @@ class Driver:
                                "error": str(e)}
 
                 with self._lock:
+                    prev = self.results.get(ch.unique_code)
+                    if (prev and prev.get("status") == "solved"
+                            and len(outcome.get("flags") or [])
+                            < len(prev.get("flags") or [])):
+                        # 别用收旗更少的一轮覆盖已解出的一轮。扫尾会重解
+                        # （is_completed 是平台字段、滞后于本轮收旗），而
+                        # 重解那轮因 ch.correct_flag_count 已刷新、直接判
+                        # solved 跳过 recovery——于是它的 outcome 总是空的，
+                        # 会把驾驶舱契约与已收旗数一起抹掉。
+                        outcome = dict(prev)
                     self.results[ch.unique_code] = outcome
                     # 容器纪律记账：尝试次数 + 累计墙钟（失速看门狗）
                     self._attempts[ch.unique_code] = (

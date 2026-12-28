@@ -774,6 +774,25 @@ class ToolExecutor:
         cand = "/opt/agent/nuclei-templates"
         return cand if os.path.isdir(cand) else None
 
+    @staticmethod
+    def _pat_hit(low: str, pat: str) -> bool:
+        """词边界指纹匹配：cve_db 注释明写 patterns 是正则语义，不是裸
+        子串——"a6" 不该命中 "a6b2"。pattern 以 / 等非字母结尾时免尾边界，
+        保住 "ecology/" 这类前缀 pattern。"""
+        p = (pat or "").lower()
+        if not p:
+            return False
+        esc = re.escape(p)
+        pre = r"(?<![a-z0-9])"
+        post = r"(?![a-z0-9])" if p[-1].isalnum() else ""
+        return re.search(pre + esc + post, low) is not None
+
+    @staticmethod
+    def _target_of(text: str) -> str:
+        """从侦察文本里抽一个目标根（payload 的 {target} 占位替换用）。"""
+        m = re.search(r"https?://[^\s/]+", text or "")
+        return m.group(0) if m else "{target}"
+
     def cve_match(self, text: str, limit: int = 5) -> str:
         """指纹 → 模板直达层（cve_db 移植，零 LLM 成本）。
 
@@ -791,7 +810,7 @@ class ToolExecutor:
             if not isinstance(e, dict):
                 continue
             pats = e.get("patterns") or []
-            matched = [str(p) for p in pats if str(p).lower() in low]
+            matched = [str(p) for p in pats if self._pat_hit(low, str(p))]
             if not matched:
                 continue
             sev = str(e.get("severity", "medium")).lower()
@@ -805,6 +824,7 @@ class ToolExecutor:
                     f"feed response headers / body snippets / URL paths.")
         hits.sort(key=lambda h: h[0])
         tdir = self._templates_dir()
+        tgt = self._target_of(text)
         out: list = []
         for _rank, e, matched in hits[:max(1, min(int(limit or 5), 10))]:
             cve = str(e.get("cve", "?"))
@@ -817,8 +837,20 @@ class ToolExecutor:
             for pl in (e.get("payloads") or [])[:2]:
                 if not isinstance(pl, dict):
                     continue
-                lines.append(f"    payload: {str(pl.get('method', 'GET')).upper()}"
-                             f" {str(pl.get('path', '/'))[:100]}")
+                # 专家 review #4：headers/data（真正的利用 payload）一并
+                # 给出，{target} 占位用抽到的目标替换——不再只丢 method+path。
+                method = str(pl.get("method", "GET")).upper()
+                path = str(pl.get("path", "/")).replace("{target}", tgt)
+                lines.append(f"    payload: {method} {path[:160]}")
+                hdrs = pl.get("headers")
+                if isinstance(hdrs, dict) and hdrs:
+                    lines.append("      headers: " + "; ".join(
+                        f"{k}: {str(v).replace('{target}', tgt)[:80]}"
+                        for k, v in list(hdrs.items())[:6]))
+                data = pl.get("data")
+                if data:
+                    lines.append("      data: "
+                                 + str(data).replace("{target}", tgt)[:200])
             m = re.match(r"CVE-(\d{4})-(\d+)", cve)
             if tdir and m:
                 tpath = os.path.join(tdir, "http", "cves", m.group(1),
