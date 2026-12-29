@@ -17,6 +17,7 @@ import re
 import time
 
 from llm import LLMAuthError
+from steps import describe_step
 
 log = logging.getLogger("agent")
 
@@ -255,11 +256,15 @@ class Solver:
     def __init__(self, llm, executor, code: str, logger=None,
                  abandon_event=None, hint_provider=None, temperature: float = 0.2,
                  model_override: str = "", stop_check=None,
-                 hint_frac: float = 0.4):
+                 hint_frac: float = 0.4, on_step=None):
         self.llm = llm
         self.ex = executor
         self.code = code
         self.log = logger or log
+        # 步骤白话解的两个去处：on_step 由 driver 接去落 events.jsonl（报表页
+        # 时间线用），step_feed 自己留一份（渗透版报告用）。见 _note_step。
+        self.on_step = on_step
+        self.step_feed: list = []
         self.temperature = temperature   # 二轮/recovery 调高以换攻击多样性
         self.model_override = model_override  # 升级模型：非空时优先于配置链
         self.hint_frac = hint_frac        # 卡壳取 hint 的步数阈值（driver 按难度注入）
@@ -827,7 +832,29 @@ class Solver:
             self.log.info("hail-mary: auto-submitted %d harvested candidate(s) "
                           "for %s", sent, self.code)
 
+    def _note_step(self, name: str, args: dict) -> None:
+        """每一步配一句白话（确定性映射，零 token、每步必有）。
+
+        三个去处：solver 自己的日志（运行日志的步骤流）、self.step_feed
+        （渗透版报告用）、on_step 回调（driver 落 events.jsonl，报表页时间线
+        用）。给人看的，所以永不抛——白话解坏了不该拖垮解题。
+        """
+        label = describe_step(name, args)
+        rec = {"code": self.code, "tool": name or "?", "plain": label,
+               "step": self.steps + 1}
+        self.step_feed.append(rec)
+        try:
+            self.log.info("[step %s] %s", rec["step"], label)
+        except Exception:                                   # noqa: BLE001
+            pass
+        if self.on_step:
+            try:
+                self.on_step(self.code, name, label, rec["step"])
+            except Exception:                               # noqa: BLE001
+                pass
+
     def _dispatch(self, name: str, args: dict, ch) -> str:
+        self._note_step(name, args)
         ex = self.ex
         s = self.code   # session 隔离键：并行 worker 下各题互不串味
         if name == "shell":

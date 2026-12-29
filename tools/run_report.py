@@ -25,6 +25,9 @@ _EVENT_GROUPS = (
     ("旗子", ("flag_candidate", "flag_verdict", "flag_duplicate",
               "flag_variant_submit", "flag_submit_transient",
               "flag_submit_invalid_state")),
+    # 步骤白话流：单独一组，于是点这个 chip 就能只看"每步在干什么"，
+    # 不被生命周期事件挤掉。数据源是 solver 的 _note_step（确定性映射）。
+    ("步骤", ("step",)),
     ("驾驶舱", ("cockpit_fanout", "range_restarted", "second_pass_started",
                 "recovery_solver_crash", "solver_crash",
                 "solver_timeout_abandon")),
@@ -193,8 +196,11 @@ def _timeline(events, summary):
         code = ev.get("code", "")
         detail = {k: v for k, v in ev.items()
                   if k not in ("ts", "event", "code")}
+        # 步骤行的白话解提到主标签位（从字段堆里 pop 出来）：翻报表的人要的
+        # 是"这步在干什么"，不是 {"tool":…,"step":…} 这坨 JSON。
+        plain = str(detail.pop("plain", "") or "")
         rows.append({"t": ts, "e": name, "g": grp, "c": str(code),
-                     "d": detail})
+                     "p": plain, "d": detail})
     groups = [g for g, _ in _EVENT_GROUPS] + ["其他"]
     present = [g for g in groups
                if any(r["g"] == g for r in rows)] or ["其他"]
@@ -264,6 +270,7 @@ h3 {{ font-size:14px; margin:0 0 6px; }}
 .ev .e {{ color:#93c5fd; min-width:190px; }}
 .ev .c {{ color:#fbbf24; min-width:70px; }}
 .ev .d {{ color:#9ca3af; word-break:break-all; }}
+.ev .d.hl {{ color:#d1fae5; }}
 .muted {{ color:#6b7280; }}
 </style>
 </head>
@@ -300,7 +307,7 @@ function render(g) {{
     `<div class="ev"><span class="t">${{r.t}}</span>` +
     `<span class="e">${{r.e}}</span>` +
     `<span class="c">${{r.c}}</span>` +
-    `<span class="d">${{escapeHtml(JSON.stringify(r.d))}}</span></div>`).join("");
+    `<span class="d${{r.p ? ' hl' : ''}}">${{r.p ? escapeHtml(r.p) : escapeHtml(JSON.stringify(r.d))}}</span></div>`).join("");
 }}
 function escapeHtml(s) {{
   return s.replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));

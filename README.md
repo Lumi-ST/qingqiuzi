@@ -12,9 +12,10 @@
 - **确定性攻击面**——crypto 解密管线（配方链 + 回放验证）+ 88 条 CVE 指纹直达，零 LLM 成本
 - **破甲教条**——拒答形状探测 + 专门 nudge，"靶场吞噬一切"
 - **三账本记忆**——ASSETS / FACTS / TRIED，解出题经验归档跨题注入
+- **步骤白话流**——每一步配一句人话（确定性映射，零 token、每步必有）：运行日志 / `events.jsonl` / 报表页时间线 / 渗透报告四处同源
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；456MB 镜像开机即解题
-- **177 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **192 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -100,11 +101,12 @@ src/
   pentest.py      内部渗透版入口——无平台契约，指着靶机打 + 出报告
   llm.py          OpenAI 兼容客户端（回退链 / 截断重试 / token 记账）
   tools.py        工具执行器（http/shell/tcp/nmap/sqlmap 等 11 工具，session 隔离）
+  steps.py        步骤白话解：工具调用 -> 一句人话（确定性映射，零 token）
   crypto.py       确定性解密管线
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            177 项
+tests/            192 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
@@ -116,6 +118,26 @@ python3 tools/run_report.py --state /work/.state --out /work/run_report.html
 ```
 
 读 `results.json` / `events.jsonl` / `summary.json`，出单文件 HTML：汇总卡片、得分曲线、逐题卡片（含路线契约）、事件时间线（分组过滤）。镜像内也带（`/opt/agent/tools/`）。
+
+### 步骤白话流
+
+系统提示明确叫模型"别写前言、别自言自语"（那省的是预算），于是日志里只剩
+裸工具调用。`src/steps.py` 用**确定性映射**把每一步翻成人话——不调模型、
+不占预算、不会偷懒（弱模型经常不写，或写成"让我想想"这类被禁掉的套话）：
+
+```
+第 5 步 · shell — 扫一遍目标：开了哪些端口、跑什么服务
+第 6 步 · http  — 发一个 HTTP 请求，看靶子怎么回：GET http://10.0.0.5/login
+第 7 步 · shell — 对着参数试 SQL 注入
+```
+
+`Solver._dispatch` 是所有工具调用的唯一收口，白话解在派发前算一次，四个去处
+同源：solver 日志（`[step N] …`）、`events.jsonl` 的 `step` 事件、报表页时间线
+（单独一个"步骤"chip，点它就能只筛步骤）、渗透版报告的"## 步骤流"小节。
+映射表分两层：11 个工具各一句兜底，shell 再认出 nmap / sqlmap / hydra / john /
+gobuster / … 换成具体那句（`sudo`/`timeout` 等包装先剥掉，否则认不出真命令）。
+`tests/test_steps.py` 钉住工具清单与映射表一一对应——加工具忘了配白话解会被
+钉出来。
 
 ## 开发账本
 

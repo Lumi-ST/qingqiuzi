@@ -234,7 +234,7 @@ class Driver:
         self._skills: list = []      # 解题经验归档：蒸馏 digest，新->旧，上限 8
 
     # ------------------------------------------------------------------ util
-    def log_event(self, event: str, **fields):
+    def log_event(self, event: str, quiet: bool = False, **fields):
         rec = {"ts": round(time.time(), 3), "event": event, **fields}
         for _attempt in range(2):
             try:
@@ -251,6 +251,15 @@ class Driver:
             except OSError:
                 break
         log.info("%s %s", event, {k: v for k, v in fields.items() if k != "ts"})
+
+    def _on_step(self, code: str, tool: str, plain: str, step: int) -> None:
+        """solver 的每一步白话解 -> events.jsonl（报表页时间线的数据源）。
+
+        quiet=True：solver 已经把自己那条日志打过了，这里再打一遍就是同
+        一件事说两遍——运行日志的步骤流会挤成双份。
+        """
+        self.log_event("step", quiet=True, code=code, tool=tool,
+                       plain=plain, step=step)
 
     def save_results(self):
         try:
@@ -893,7 +902,8 @@ class Driver:
                         temperature=solver_temp,
                         model_override=model_override,
                         hint_frac=self._hint_frac(ch),
-                        stop_check=lambda: self._stop)
+                        stop_check=lambda: self._stop,
+                        on_step=self._on_step)
         result_box: dict = {}
 
         def _run_solver():
@@ -1005,7 +1015,8 @@ class Driver:
                                              temperature=0.7,
                                              model_override=self.cfg.escalate_model,
                                              hint_frac=self._hint_frac(ch),
-                                             stop_check=lambda: self._stop)
+                                             stop_check=lambda: self._stop,
+                                             on_step=self._on_step)
                             deadline2 = time.time() + recover_budget
                             try:
                                 report2 = solver2.solve(ch, addrs2, knowledge, deadline2,
@@ -1100,7 +1111,8 @@ class Driver:
                                     hint_provider=None,   # hint 预算归主线；路线用共享账本
                                     temperature=temp,
                                     model_override=model_ovr,
-                                    stop_check=lambda: self._stop)
+                                    stop_check=lambda: self._stop,
+                                    on_step=self._on_step)
                     box["report"] = solver.solve(
                         ch, addrs, knowledge, route_deadline,
                         steps, probe_note=probe_note, pre_recon=pre_recon,
