@@ -154,6 +154,24 @@ python3 tools/run_report.py --state /work/.state --out /work/run_report.html
 
 读 `results.json` / `events.jsonl` / `summary.json`，出单文件 HTML：汇总卡片、得分曲线、逐题卡片（含路线契约）、事件时间线（分组过滤）。镜像内也带（`/opt/agent/tools/`）。
 
+### 两个入口、两份产物（别搞混）
+
+同一套 `Solver` / `ToolExecutor`，两条入口，**产物口吻不同**：
+
+| | 平台版（`driver.py`） | 渗透版（`pentest.py`） |
+|---|---|---|
+| 谁在评分 | TSecBench 平台计分牌 | 没有平台——发现即产物 |
+| `report_flag` | 交上去，等平台裁决 | 记一条发现（Findings 归档） |
+| 主产物 | `results.json` + `events.jsonl` + **报表页**（上面那节） | **`pentest_report.md`** + 三账本 |
+| 跑法 | 开机自动扫 50 题队列 | `-t https://10.0.0.5/` 打一枪出报告 |
+
+渗透报告是**分层的**：上半页给只看顶部的人（一句话 + 人话结论表），下半页
+给懂行的人（原样发现 / 三账本 / 步骤流 / 侦察摘要）。所以「报表页」那节讲的
+是平台版；要看渗透报告长什么样，跑 `python3 pentest.py -t <靶机>` 拿
+`pentest_report.md`。两版的口吻差异由 `PentestSolver` 的四张替换表
+（`FRAMING` / `RUNTIME_FRAMING` / `TOOL_REFRAMING` / `STEP_PLAIN`）收口，
+每张都有防漂移哨兵测试——步骤口吻曾漏进渗透报告，就是第四张表补上的。
+
 ### 预算与调度（run 81271 复盘）
 
 实盘一次 20.12/100 的复盘结论：**50 题 × 20min 下限 ÷ 3 并发要 5.5 小时才
