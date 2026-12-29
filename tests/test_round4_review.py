@@ -6,7 +6,7 @@
         新 200 URL / notes 变长都算「新信息」。
   P0-3 watchdog 超时与 solver 崩溃分支也要把平台已计分的旗读回来。
   P1-1 http 工具默认不校验证书（靶场普遍自签）。
-  P1-2 cve_db 加厚到 150 条量级（国产面板/中间件/K8s/2024-2026）。
+  P1-2 cve_db 加厚到 159 条（国产面板/中间件/K8s/2024-2026）。
   P1-3 recon：地址进 facts（{target} 可替换）、缓存键跟地址走、
         非常规端口先走 tcp banner。
   P1-4 命中指纹自动跑匹配到的 nuclei 模板。
@@ -113,11 +113,17 @@ class StepsCap(unittest.TestCase):
         drv = _driver(max_steps_per_challenge=120, deep_steps_cap=120)
         self.assertEqual(drv._steps_cap_for(3600), 120)
 
+    def test_deep_cap_below_base_still_returns_base(self):
+        """怪配置（deep < base）也不能把步数压到 base 以下。"""
+        drv = _driver(max_steps_per_challenge=90, deep_steps_cap=10)
+        self.assertEqual(drv._steps_cap_for(10 ** 6), 90)
+        self.assertEqual(drv._steps_cap_for(0), 90)
+
 
 # ------------------------------------------------------------- P0-1 靶场判死活
 class RangeBroken(unittest.TestCase):
     class _FC:
-        def __init__(self, status="running"):
+        def __init__(self, status="available"):
             self.status = status
 
         def list_challenges(self):
@@ -127,12 +133,12 @@ class RangeBroken(unittest.TestCase):
 
     def test_timeout_counts_as_broken(self):
         drv = _driver()
-        drv.client = self._FC("running")
+        drv.client = self._FC("available")
         self.assertTrue(drv._range_broken("c1", "timeout", "ok"))
 
     def test_failed_probe_counts_as_broken(self):
         drv = _driver()
-        drv.client = self._FC("running")
+        drv.client = self._FC("available")
         self.assertTrue(drv._range_broken("c1", "partial",
                                           "h:80 -> PROBE FAILED: refused"))
 
@@ -153,8 +159,24 @@ class RangeBroken(unittest.TestCase):
     def test_healthy_range_is_kept(self):
         """容器在跑 + 探针通 = 没坏：别把立足点清掉。"""
         drv = _driver()
-        drv.client = self._FC("running")
+        drv.client = self._FC("available")
         self.assertFalse(drv._range_broken("c1", "partial", "h:80 -> 200 OK"))
+
+    def test_platform_vocabulary_all_five(self):
+        """复查修 P0-1：§5.1 的五个状态逐个判，别只认一个词。
+
+        旧码 `st != "running"` 里 "running" 不在词表内，于是真平台唯一
+        的可用态 "available" 反被判坏——range_kept 成了死分支。
+        """
+        expect = {"available": False, "running": False,     # 容错收下
+                  "pending": True, "stop_pending": True, "stopped": True,
+                  "": True}
+        for st, broken in expect.items():
+            drv = _driver()
+            drv.client = self._FC(st)
+            self.assertEqual(
+                drv._range_broken("c1", "partial", "h:80 -> 200 OK"), broken,
+                "container_status=%r 判错" % st)
 
     def test_platform_error_is_conservatively_broken(self):
         class FC:
@@ -176,7 +198,7 @@ class RecoverySkipOnStall(unittest.TestCase):
 
         def list_challenges(self):
             c = _ch()
-            c.container_status = "running"
+            c.container_status = "available"   # §5.1 的可用态
             return [c]
 
         def start_challenge(self, code):
@@ -248,7 +270,7 @@ class HealthyRangeIsNotRestarted(unittest.TestCase):
     class _FC:
         def list_challenges(self):
             c = _ch()
-            c.container_status = "running"
+            c.container_status = "available"   # §5.1 的可用态
             return [c]
 
         def start_challenge(self, code):
@@ -317,6 +339,117 @@ class LiveFlags(unittest.TestCase):
                       "flags": ["flag{r}", "flag{s}"], "steps": 0}
         self.assertFalse(Driver._outcome_is_thinner(more_flags, prev))
         self.assertFalse(Driver._outcome_is_thinner(thin, None))
+
+    def test_cockpit_prev_without_steps_is_protected(self):
+        """复查修 P0-3：驾驶舱解出的 prev **没有 steps 键**。
+
+        _cockpit_fanout 只写 routes/status/flags。旧末句 `ns == 0 and
+        ps > 0` 在这种 prev 上恒 False（ps=0），于是扫尾重解那轮把驾驶舱
+        契约（routes）抹掉——正是本守卫 docstring 点名要保的场景。
+        """
+        prev = {"code": "c1", "status": "solved", "flags": ["flag{r}"],
+                "routes": [{"category": "x"}, {"category": "y"}]}
+        self.assertNotIn("steps", prev)
+        thin = {"code": "c1", "status": "solved", "flags": ["flag{r}"],
+                "steps": 0}
+        self.assertTrue(Driver._outcome_is_thinner(thin, prev),
+                        "routes 2->0 且旗数不增 = 被全面压制，该认旧的那轮")
+        # 三项全相等 = 打平，留新一轮（别把等价的一轮当薄的丢掉）
+        equal = {"code": "c1", "status": "solved", "flags": ["flag{r}"],
+                 "steps": 0, "routes": [{"category": "x"},
+                                        {"category": "y"}]}
+        self.assertFalse(Driver._outcome_is_thinner(equal, prev))
+        # 新一轮带回更多路线 = 不薄
+        better = {"code": "c1", "status": "solved", "flags": ["flag{r}"],
+                  "steps": 0,
+                  "routes": [{"category": "x"}, {"category": "y"},
+                             {"category": "z"}]}
+        self.assertFalse(Driver._outcome_is_thinner(better, prev))
+
+
+class AddrBoundary(unittest.TestCase):
+    """复查修 P1-3②：legacy recon 缓存的认领要边界匹配 + 顺带落新键。"""
+
+    def test_superset_address_not_claimed(self):
+        self.assertTrue(Driver._addr_in_text("scan of 10.0.0.5 done\n",
+                                             ["10.0.0.5"]))
+        # "10.0.0.52" 含 "10.0.0.5" 子串，但边界不干净 -> 不认领
+        self.assertFalse(Driver._addr_in_text("nmap report 10.0.0.52 open\n",
+                                              ["10.0.0.5"]))
+        self.assertFalse(Driver._addr_in_text("host=10.0.0.5:8080\n",
+                                              ["10.0.0.5"]))
+        self.assertTrue(Driver._addr_in_text("host=10.0.0.5:8080\n",
+                                             ["10.0.0.5:8080"]))
+        self.assertFalse(Driver._addr_in_text("nothing here\n", ["10.0.0.5"]))
+        self.assertFalse(Driver._addr_in_text("x\n", ["", ""]))
+        self.assertTrue(Driver._addr_in_text("- 10.0.0.5\n", ["10.0.0.5"]))
+
+    def test_legacy_claim_promotes_to_keyed_cache(self):
+        work = tempfile.mkdtemp(prefix="tsec-r4-legacy-")
+        drv = _driver(workdir=work)
+        code = "cL"
+        with open(os.path.join(work, "recon_%s.md" % code), "w",
+                  encoding="utf-8", newline="") as fh:
+            fh.write("## Targets\n- 10.0.0.5:8080\nHTTP/1.1 200 OK\n")
+        out = drv._auto_recon(["10.0.0.5:8080"], code)
+        self.assertIn("10.0.0.5:8080", out)
+        # 认领后必须落新键缓存，否则迁移是半截的、每趟重读 legacy
+        keyed = [f for f in os.listdir(work)
+                 if f.startswith("recon_%s_" % code) and f.endswith(".md")]
+        self.assertEqual(len(keyed), 1, "legacy 认领后应生成 recon_<code>_<md5>.md")
+
+    def test_stale_legacy_not_claimed_for_new_addr(self):
+        work = tempfile.mkdtemp(prefix="tsec-r4-stale-")
+        drv = _driver(workdir=work)
+        with open(os.path.join(work, "recon_cS.md"), "w",
+                  encoding="utf-8", newline="") as fh:
+            fh.write("## Targets\n- 10.0.0.52:8080\nold map\n")
+        out = drv._auto_recon(["10.0.0.5:8080"], "cS")
+        self.assertNotIn("old map", out)
+
+
+class TargetPlaceholder(unittest.TestCase):
+    """复查修 P1-3①：裸地址（平台 §5.1 的 container_addr 格式）也要能替换 {target}。"""
+
+    def test_bare_hostport_is_found(self):
+        got = ToolExecutor._target_of("## Targets\n- 10.0.1.5:8080\n"
+                                      "HTTP/1.1 200 OK\n")
+        self.assertEqual(got, "10.0.1.5:8080")
+
+    def test_explicit_url_still_wins(self):
+        got = ToolExecutor._target_of("## Targets\n- http://demo:8080\n"
+                                      "url=http://demo:8080/x\n")
+        self.assertEqual(got, "http://demo:8080")
+
+    def test_no_target_returns_placeholder(self):
+        self.assertEqual(ToolExecutor._target_of("uid=0(root)\n"), "{target}")
+
+    def test_clock_like_token_is_not_a_target(self):
+        self.assertEqual(ToolExecutor._target_of("Dec 29 12:30\n"), "{target}")
+
+
+class NotesBytesWalksTree(unittest.TestCase):
+    """复查修 P0-2：notes 信号要跟着读回侧走全树（cwd 可被 cd 改）。"""
+
+    def test_notes_in_subdir_counts(self):
+        work = tempfile.mkdtemp(prefix="tsec-r4-notes-")
+        ex = ToolExecutor(work, os.path.join(work, ".state"))
+        s = Solver(object(), ex, "cN")
+        sub = os.path.join(work, "deep")
+        os.makedirs(sub, exist_ok=True)
+        with open(os.path.join(sub, "notes_cN.md"), "w", encoding="utf-8") as fh:
+            fh.write("x" * 200)
+        self.assertEqual(s._notes_bytes(), 200)
+
+    def test_clock_token_is_not_progress(self):
+        work = tempfile.mkdtemp(prefix="tsec-r4-clock-")
+        ex = ToolExecutor(work, os.path.join(work, ".state"))
+        s = Solver(object(), ex, "cK")
+        before = s._last_new_info_step
+        self.assertFalse(s._progress_signal("Mon Dec 29 12:30:00 CST 2026\n", "shell"))
+        self.assertEqual(s._last_new_info_step, before)
+        # 真 host:port 仍算战利品
+        self.assertTrue(s._progress_signal("connecting to 10.0.0.5:8080\n", "shell"))
 
 
 class ProgressSignal(unittest.TestCase):
@@ -607,6 +740,74 @@ class KnowledgeScoring(unittest.TestCase):
                              "privesc sudo cloud docker k8s waf bypass "
                              "web sqli pwn rop heap crypto rsa pivot smb")
         self.assertLessEqual(len(select_playbooks(ch)), 3)
+
+    def test_injection_budget_says_what_it_dropped(self):
+        """复查补测：26k 额度与「超额明说 skipped」原先全仓零覆盖。
+
+        静默丢一本 playbook 与「这题没有对应样板」在报表上长得一样，
+        排障时分不出来——所以超额必须留痕。
+        """
+        import knowledge as K
+        ch = _ch(description="web sqli pwn rop heap crypto rsa pivot smb "
+                             "privesc sudo cloud docker k8s waf bypass forensics")
+        real_chars = K._MAX_CHARS
+        try:
+            K._MAX_CHARS = 1          # 逼每一本都超额
+            text = K.load_knowledge(ch)
+            self.assertIn("skipped", text.lower())
+            K._MAX_CHARS = real_chars
+            normal = K.load_knowledge(ch)
+            self.assertNotIn("skipped", normal.lower())
+        finally:
+            K._MAX_CHARS = real_chars
+
+
+# --------------------------------------------- 复查补测：env 名真的接上了吗
+class EnvKnobsWired(unittest.TestCase):
+    """复查补测：四个新旋钮的 **env 名** 原先零覆盖——测试全用 kwargs
+    直构 Config，名字拼错也全绿（.env.example 写了文档没人验）。"""
+
+    def test_all_four_knobs_parse_from_env(self):
+        env = {"AGENT_HTTP_VERIFY": "1",
+               "AGENT_ZERO_RETRY_MIN": "7",
+               # deep 被 validate 抬到 >= max_steps，故一并压低 max_steps
+               "AGENT_MAX_STEPS": "20",
+               "AGENT_DEEP_STEPS_CAP": "44",
+               "AGENT_SKIP_RECOVERY_ON_STALL": "0"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            c = Config.from_env()
+        self.assertTrue(c.http_verify)
+        self.assertEqual(c.zero_retry_min, 7)
+        self.assertEqual(c.deep_steps_cap, 44)
+        self.assertFalse(c.skip_recovery_on_stall)
+
+    def test_defaults_when_env_absent(self):
+        for k in ("AGENT_HTTP_VERIFY", "AGENT_ZERO_RETRY_MIN",
+                  "AGENT_DEEP_STEPS_CAP", "AGENT_SKIP_RECOVERY_ON_STALL"):
+            os.environ.pop(k, None)
+        c = Config.from_env()
+        self.assertFalse(c.http_verify)
+        self.assertEqual(c.zero_retry_min, 10)
+        self.assertEqual(c.deep_steps_cap, 150)
+        self.assertTrue(c.skip_recovery_on_stall)
+
+
+# ------------------------------------- 复查补测：cockpit 路线吃得到步数放大
+class CockpitStepsCapWired(unittest.TestCase):
+    def test_cockpit_fanout_accepts_steps_cap(self):
+        """复查修 P2-1 后半：_cockpit_fanout 原先硬按
+        max_steps_per_challenge//2，同轮 solver2 却用 steps_cap//2——
+        默认 recovery 路径（cockpit_routes>=2）吃不到 P2-1 的放大。"""
+        import inspect
+        sig = inspect.signature(Driver._cockpit_fanout)
+        self.assertIn("steps_cap", sig.parameters)
+        self.assertEqual(sig.parameters["steps_cap"].default, 0)
+
+    def test_source_passes_steps_cap_at_call_site(self):
+        import inspect
+        import driver as D
+        src = inspect.getsource(D)
+        self.assertIn("steps_cap=steps_cap", src)
 
 
 # ------------------------------------------------------- P2-3 flag 变体/收割

@@ -21,7 +21,7 @@
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——驱动本体零第三方依赖；`docker save | gzip` 后 855MB（限内 3GB），开机即解题
 - **镜像内自带工具链**——sshpass / gdb / strace / ffuf / exiftool / tshark / hashcat / proxychains4 / z3，以及 `/opt/agent/wordlists`（10k 口令 + dirb common/big/vulns 全套）
-- **379 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **396 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -141,7 +141,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            379 项
+tests/            396 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```

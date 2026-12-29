@@ -880,7 +880,13 @@ class Solver:
     # 每条按「值」去重（_prog_seen）：同一个 host 反复打不会一直续命，
     # 真在原地打转时早停仍然数得到。
     _PROG_UID = re.compile(r"uid=(\d+)\(([^)]*)\)")
+    # 复查修：这条会匹配时钟状 token——`date` / `ls -l` 输出里的 "12:30"
+    # 被当成 host="12" port="30"，于是「每步都有新 host」，原地打转的
+    # solver 永远数不到早停，与上面注释的意图相反。加一条排除：纯数字
+    # 主机名 + 两位以内端口（时钟形态）不算战利品；带点的 IP 与带字母的
+    # 主机名照旧认（127.0.0.1:80、db:5432 都留着）。
     _PROG_HOST = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9._-]+):(\d{2,5})\b")
+    _PROG_CLOCK = re.compile(r"^\d+$")
     _PROG_CRED = re.compile(
         r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|user|username)"
         r"\b\s*[:=]\s*(\S+)")
@@ -917,10 +923,26 @@ class Solver:
         return out[:8]
 
     def _notes_bytes(self) -> int:
-        """notes 账本当前字节数（拿不到就算 0）。"""
+        """notes 账本当前字节数（拿不到就算 0）。
+
+        复查修：写回侧 write_file 的相对路径按 **session cwd** 解析，solver
+        一旦 cd 进子目录，notes_<code>.md 就落在子目录里，而这里只 stat
+        workdir 根目录 -> getsize 抛 OSError -> 恒返回 0 -> 「notes 变长」
+        这条信号对该 solver 静默失效。读回侧 _notes_text 是 rglob 全树找，
+        读比信号宽、不对称。改成同一口径：全树求和。
+        """
         try:
-            p = os.path.join(self.ex.workdir, "notes_%s.md" % self.code)
-            return os.path.getsize(p)
+            root = self.ex.workdir
+            name = "notes_%s.md" % self.code
+            total = 0
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    if fn == name:
+                        try:
+                            total += os.path.getsize(os.path.join(dirpath, fn))
+                        except OSError:
+                            pass
+            return total
         except (OSError, AttributeError):
             return 0
 
@@ -933,7 +955,10 @@ class Solver:
         for m in self._PROG_UID.finditer(s):
             fresh.append("uid:" + m.group(0))
         for m in self._PROG_HOST.finditer(s):
-            fresh.append("hp:%s:%s" % (m.group(1), m.group(2)))
+            h, prt = m.group(1), m.group(2)
+            if self._PROG_CLOCK.match(h) and len(prt) <= 2:
+                continue        # 时钟形态（"12:30"），不是 host:port
+            fresh.append("hp:%s:%s" % (h, prt))
         for m in self._PROG_CRED.finditer(s):
             fresh.append("cred:%s=%s" % (m.group(1).lower(), m.group(2)[:48]))
         if name == "http":

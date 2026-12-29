@@ -856,11 +856,26 @@ class ToolExecutor:
         post = r"(?![a-z0-9])" if p[-1].isalnum() else ""
         return re.search(pre + esc + post, low) is not None
 
+    # 复查修：平台 §5.1 的 container_addr 是**裸地址** host:port（无 scheme），
+    # 而 recon 的 `## Targets` 就是按这个原样拼的（`- 10.0.1.5:8080`）。
+    # 旧 _target_of 只认 http(s)://，于是裸地址题的 {target} 永远不替换、
+    # payload 里留着字面量 {target} 打空气。这里补一条行首裸地址规则：
+    # 主机名要像名字（点分/全数字 IP/localhost），端口 2~5 位。
+    _BARE_TARGET_RE = re.compile(
+        r"(?m)^[\s\-*]*((?:[A-Za-z0-9._-]+\.)+[A-Za-z]{2,}"
+        r"|\d{1,3}(?:\.\d{1,3}){3}|localhost):(\d{2,5})(?!\d)")
+
     @staticmethod
     def _target_of(text: str) -> str:
         """从侦察文本里抽一个目标根（payload 的 {target} 占位替换用）。"""
-        m = re.search(r"https?://[^\s/]+", text or "")
-        return m.group(0) if m else "{target}"
+        text = text or ""
+        m = re.search(r"https?://[^\s/]+", text)
+        if m:
+            return m.group(0)
+        m = ToolExecutor._BARE_TARGET_RE.search(text)
+        if m:
+            return f"{m.group(1)}:{m.group(2)}"
+        return "{target}"
 
     def cve_match(self, text: str, limit: int = 5) -> str:
         """指纹 → 模板直达层（cve_db 移植，零 LLM 成本）。

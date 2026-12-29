@@ -565,6 +565,66 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
   八条里每一条的判据与回退开关；`.env.example` 补四个新旋钮说明；
   README 同步计数（159 条 CVE / 379 项测试）。
 
+### 复查（第四轮修完之后再来一遍）
+
+不拿上一轮的结论当依据，派两个独立审查员各审一遍（一个挑 diff 里的
+bug，一个只核「声称 vs 代码 vs 测试」）。**两人独立收敛到同一个 P1**，
+而且都是上一轮没抓到的：
+
+- **P1 `_range_broken` 用错了状态词表**。判据写的是 `st != "running"`，
+  而官方 §5.1 的词表是 pending / **available** / stop_pending / stopped
+  ——`"running"` 根本不在里面，全仓唯一的出处是那条 review 测试自己造的
+  fake。后果：真平台唯一可用的 `available` 反被判「坏了」，于是
+  `range_kept`（原地接着打）在真机上是**死分支**，P0-1 的主修等于没落地，
+  只有 stall-skip 那一半真生效。改成 `_RANGE_ALIVE_STATUSES`（available
+  为准，running 一并容错），并把五个状态逐个上测试。
+  测试之所以没抓到，是因为 `test_healthy_range_is_kept` 恰好用那个假词表
+  过关——**壳测试替真 bug 背了书**。
+- **P1 `_outcome_is_thinner` 对驾驶舱 prev 失效**。末句 `ns == 0 and
+  ps > 0`，而 `_cockpit_fanout` 只写 routes/status/flags、从不写 steps，
+  于是 ps=0、末句恒 False → 扫尾重解那轮把驾驶舱契约（routes）抹掉——
+  正是这个函数 docstring 点名要保的场景。改成「三项证据全面不超过旧一轮
+  且至少一项更少 = 被全面压制」。缺 steps 键的 prev 于是也判得对。
+
+另外 7 条 P2 一并修掉：
+
+- `_target_of` 只认 `http(s)://`，而平台 `container_addr` 是**裸地址**
+  `host:port`，`## Targets` 就按这个原样拼 → 裸地址题的 `{target}` 永远
+  不替换。补行首裸地址规则（点分名/全数字 IP/localhost + 2~5 位端口）。
+- `_notes_bytes` 只 stat workdir 根目录，而写回侧按 session cwd 解析——
+  solver 一旦 cd 进子目录，「notes 变长」这条信号静默失效（读回侧是
+  rglob 全树，读比信号宽）。改成同口径全树求和。
+- `_PROG_HOST` 会匹配时钟状 token（`date` 输出里的 `12:30` → host=12
+  port=30），于是原地打转的 solver 每步都算「新信息」、早停永远数不到，
+  与注释意图相反。加排除：纯数字主机名 + ≤2 位端口不算战利品。
+- 驾驶舱路线步数仍按 `max_steps_per_challenge // 2`，而同轮 solver2 已改用
+  `steps_cap // 2` ——默认 recovery 路径（`cockpit_routes>=2`）吃不到
+  P2-1 的放大。`_cockpit_fanout` 加 `steps_cap` 参数，调用点传下去。
+- legacy recon 缓存认领用裸子串：`"10.0.0.5"` 会被含 `"10.0.0.52"` 的旧
+  正文蒙对；且认领后不落新键缓存，迁移是半截的。新增
+  `Driver._addr_in_text()` 做边界匹配 + 认领时顺带写 `recon_<code>_<md5>.md`。
+- cve_match + nuclei 自动扫的 `except Exception: pass` 无痕迹——DB 形状
+  意外时 P1-4 整段静默消失，events.jsonl 零记录。补 `recon_cve_nuclei_failed`。
+- `_outcome_is_thinner` 上叠了两个 `@staticmethod`（≤3.9 会 TypeError）；
+  `knowledge/__init__.py` 的注释被上一轮编辑弄成「件件指纹单」（应为
+  「CVE 指纹单」）且条数还是 88。都修掉。
+- `src/agent.py` 被上一轮整体写成 CRLF（其余全 LF），blame 被污染 ——
+  归一化回 LF。
+- 删掉 `dist/` 下两个 455MB 的**陈旧 tar**（构建脚本输出在仓库根，
+  `dist/` 是上一轮的孤儿产物，拿错就交旧包）。
+
+**壳测试清单**（审查员点出来、这轮补成真分支）：
+`test_zero_retry_lets_more_challenges_fit`（等价于已断言过的 zr<deep）、
+`test_never_below_configured_base`（deep==base，删掉放大逻辑照样过）、
+`test_config_wires_it`（只断言默认值是默认值）、
+`test_healthy_range_is_kept`（靠假词表）、
+`test_report_flag_records_live_flags_per_code`（只验记账写入，不验声称主体）、
+`test_thinner_round_does_not_wipe_evidence`（prev 带 steps，恰好绕过洞）。
+新增 17 项（→ **396 项，双端绿**）：五状态逐个判、驾驶舱 prev 无 steps、
+`_addr_in_text` 边界、legacy 认领落新键、`{target}` 裸地址、notes 全树、
+时钟 token 不算进展、四个新旋钮**经 `from_env` 的 env 名**解析、
+注入超额留痕、`_cockpit_fanout(steps_cap=)` 接线。
+
 ### 本轮出包实测
 
 镜像从 1.91GB 涨到 **3.72GB**（P1-2 的 gcc/gdb/JRE/tshark/hashcat 拖的），

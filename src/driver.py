@@ -646,13 +646,22 @@ class Driver:
                        min(self.cfg.deep_steps_cap,
                            max(base, int(budget // 30)))))
 
+    # 容器「还能打」的状态集合。官方文档 §5.1 的词表是
+    # pending / available / stop_pending / stopped，其中**只有 available
+    # 才有 container_addr**（_wait_ready 同口径，见本文件上方那段注释）。
+    # 复查抓到：这里原先写 st != "running"，而 "running" 不在词表里——
+    # 健康靶场报 available 时被判成「坏了」，range_kept 分支在真平台上
+    # 是死代码，P0-1 的「原地接着打」等于没落地。
+    # "running" 一并收下只是容错（万一平台换词表），不再当判据主轴。
+    _RANGE_ALIVE_STATUSES = ("available", "running")
+
     def _range_broken(self, code: str, status: str, probe_note: str) -> bool:
         """靶场是不是真的坏了（四轮 review P0-1）。
 
         判据（任一命中即「坏了」，才值得 close→start 换一台）：
           * 本次 solve 是 watchdog 超时杀掉的（容器大概率被打挂/卡死）；
           * 上一次探活探针明确失败（PROBE FAILED）；
-          * 平台侧对账显示容器已经不在 running。
+          * 平台侧对账显示容器不在 §5.1 的可用态（available）。
         三条都不命中 = 容器还活着、探针也通，只是没打出来——那就原地
         接着打，别把立足点（shell / 会话 / 已试凭据 / cwd 里的文件）清掉。
         """
@@ -668,9 +677,8 @@ class Driver:
         if rec is None:
             return True
         st = getattr(rec, "container_status", "")
-        return st != "running"
+        return st not in self._RANGE_ALIVE_STATUSES
 
-    @staticmethod
     @staticmethod
     def _outcome_is_thinner(outcome: dict, prev: dict) -> bool:
         """新一轮是不是比已记录的那轮「更薄」（四轮 review P0-3 补）。
@@ -680,22 +688,27 @@ class Driver:
         直接跳过 recovery——它的 outcome 只剩 _live_flags 补回来的旗，
         驾驶舱契约（routes）与真实步数全丢。原来的守卫只比旗数，
         _live_flags 一上就把两边旗数拉平、守卫失效（四轮 cockpit 测试实证）。
-        判据：旗数不增、且证据（routes / steps）也不更多 -> 认旧的那轮。
+        判据（复查修）：新一轮在旗数 / routes / steps 三项证据上**全面不
+        超过**旧一轮、且至少一项更少 -> 被全面压制 -> 认旧的那轮。
+        旧写法末句是 `ns == 0 and ps > 0`，对**驾驶舱解出的 prev** 失效：
+        _cockpit_fanout 只写 routes/status/flags、从不写 steps，于是 ps=0，
+        末句恒 False -> 扫尾重解那轮把驾驶舱契约（routes）抹掉——正是本
+        函数 docstring 点名要保的场景。改成「被全面压制」后，缺 steps 键
+        的 prev 也能判对（routes 2 -> 0 就是被压制）。
         """
         if not prev or prev.get("status") != "solved":
             return False
         nf = len(outcome.get("flags") or [])
         pf = len(prev.get("flags") or [])
-        if nf > pf:
-            return False
-        if len(outcome.get("routes") or []) > len(prev.get("routes") or []):
-            return False
+        nr = len(outcome.get("routes") or [])
+        np_ = len(prev.get("routes") or [])
         ns = outcome.get("steps") or 0
         ps = prev.get("steps") or 0
-        if ns > ps:
+        # 任何一项更多 = 新一轮真带回了东西，别覆盖
+        if nf > pf or nr > np_ or ns > ps:
             return False
-        # 旗数与证据都不更多：只有「新一轮一步没跑、旧一轮真跑了」才算薄
-        return ns == 0 and ps > 0
+        # 三项都不更多：至少一项严格更少才算「薄」（全相等 = 打平，留新的）
+        return nf < pf or nr < np_ or ns < ps
 
     @staticmethod
     def _partial_note(accepted: list, remaining: int) -> str:
@@ -733,6 +746,27 @@ class Driver:
         return False
 
     # ------------------------------------------------------- recon / notes
+    @staticmethod
+    def _addr_in_text(text: str, addrs: list) -> bool:
+        """地址是否以「边界完整」的形式出现在 text 里（复查修 P1-3 legacy 迁移）。
+
+        地址两侧不许再跟地址字符（字母/数字/点/冒号/连字符），否则
+        "10.0.0.5" 会被含 "10.0.0.52" 的正文蒙对。
+        """
+        _edge = set("abcdefghijklmnopqrstuvwxyz"
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:-")
+        for a in addrs:
+            if not a:
+                continue
+            for m in re.finditer(re.escape(a), text):
+                s, e = m.start(), m.end()
+                before = text[s - 1] if s else ""
+                after = text[e] if e < len(text) else ""
+                if before in _edge or after in _edge:
+                    continue
+                return True
+        return False
+
     def _auto_recon(self, addrs: list, code: str = "") -> str:
         """确定性预侦察：harness 替模型跑掉最 boring 的前几步
         （HTTP 头/正文、robots.txt、.git 泄露、.env 泄露、nmap top-50），
@@ -763,12 +797,21 @@ class Driver:
             except OSError:
                 pass
             # 迁移：旧版无摘要的 recon_<code>.md——正文里出现当前地址之一
-            # 才认领，否则是上一台靶场的旧地图。
+            # 才认领，否则是上一台靶场的旧地图。复查修两处：
+            #   ① 认领要用**边界匹配**：裸子串会把 "10.0.0.5" 认进含
+            #      "10.0.0.52" 的旧正文（nmap / 端口列表很容易出现超串）；
+            #   ② 认领后**顺带落新键缓存**，否则迁移是半截的——
+            #      recon_<code>_<md5>.md 永远不生成，legacy 被每趟重读。
             legacy = os.path.join(self.executor.workdir, f"recon_{code}.md")
             try:
                 with open(legacy, encoding="utf-8", newline="") as fh:
                     old = fh.read()
-                if old.strip() and any(a in old for a in addrs):
+                if old.strip() and self._addr_in_text(old, addrs):
+                    try:
+                        with open(cache, "w", encoding="utf-8", newline="") as fh2:
+                            fh2.write(old)
+                    except OSError:
+                        pass
                     return old
             except OSError:
                 pass
@@ -905,7 +948,11 @@ class Driver:
                                 f"## nuclei scan (auto-run on {len(tpls)} "
                                 f"matched templates)\n" + _clip(scan, 700))
             except Exception:  # noqa: BLE001
-                pass
+                # 复查修：这里原先是裸 pass——cve_db 形状意外时 P1-4 整段
+                # 「指纹直达 + nuclei 自动扫」会静默消失，events.jsonl 零
+                # 痕迹，排障时无从查起。留一条事件就够（不拖垮 recon）。
+                self.log_event("recon_cve_nuclei_failed",
+                               code=code, error=traceback.format_exc()[-400:])
         # nmap：每个唯一主机扫一次 top-50
         if shutil.which("nmap"):
             for h in seen_hosts:
@@ -1326,7 +1373,8 @@ class Driver:
                             self._cockpit_fanout(ch, code, addrs2, knowledge,
                                                  notes_now, probe_note2,
                                                  outcome, recover_budget,
-                                                 pre_recon=recon)
+                                                 pre_recon=recon,
+                                                 steps_cap=steps_cap)
                         else:
                             # recovery = auditor 第二生命：升级模型（AGENT_ESCALATE_MODEL，
                             # 配置则优先于回退链）+ 更高温度换攻击多样性 + auditor 种子
@@ -1383,7 +1431,8 @@ class Driver:
     # ------------------------------------------------------------ cockpit
     def _cockpit_fanout(self, ch, code: str, addrs: list, knowledge: str,
                         notes_text: str, probe_note: str, outcome: dict,
-                        budget_s: float, pre_recon: str = "") -> None:
+                        budget_s: float, pre_recon: str = "",
+                        steps_cap: int = 0) -> None:
         """驾驶舱委派（模式 A 移植 + 角色池选角）。
 
         前提（调用方已满足）：主 solver 打满本次预算没拿旗 / 靶场已重启
@@ -1406,7 +1455,12 @@ class Driver:
         # 都等满 route_budget+grace，n 路串行叠加，整体越过本题 deadline。
         route_deadline = min(time.time() + route_budget,
                              self.deadline_ts - CLEANUP_RESERVE_S)
-        steps = max(20, self.cfg.max_steps_per_challenge // 2)
+        # 与同轮 recovery 的 solver2 路线同口径（复查修）：P2-1 把深挖趟的
+        # 步数帽放大到 deep_steps_cap，而这里原先仍按 max_steps_per_challenge
+        # 折半——默认 cockpit_routes>=2 走的正是这条默认 recovery 路径，
+        # 吃不到放大。调用方传了 steps_cap 就用它。
+        _cap = steps_cap or self.cfg.max_steps_per_challenge
+        steps = max(20, _cap // 2)
         # 角色池指纹选角（planner 派专家）：题面/探针/账本信号决定
         # 上哪几位专家；无信号时与旧三路线默认兼容（inject-data + access-auth）
         specs = _select_roles(ch, addrs, probe_note, notes_text,
