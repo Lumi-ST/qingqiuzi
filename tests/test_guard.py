@@ -36,6 +36,18 @@ class TargetFixups(unittest.TestCase):
         t = guard.normalise_target("https://10.0.0.5///")
         self.assertEqual(t.value, "https://10.0.0.5")
 
+    def test_collapses_repeated_slashes_in_path(self):
+        """路径中间的 ///admin 也要收——大写协议 + 多斜杠是最常见的手滑组合。"""
+        t = guard.normalise_target("HTTPS://10.0.0.5///admin")
+        self.assertEqual(t.value, "https://10.0.0.5/admin")
+        self.assertTrue(any("斜杠" in h for h in t.hints), t.hints)
+        self.assertIn("小写", " ".join(t.hints), t.hints)
+
+    def test_keeps_single_path_slashes(self):
+        t = guard.normalise_target("https://10.0.0.5/a/b/c")
+        self.assertEqual(t.value, "https://10.0.0.5/a/b/c")
+        self.assertEqual(t.hints, [])
+
     def test_fixes_stray_dots_in_hostname(self):
         t = guard.normalise_target("https://10.0.0..5/")
         self.assertIn("10.0.0.5", t.value)

@@ -72,11 +72,18 @@ def normalise_target(raw: str) -> Target:
             s = f"{m.group(1).lower()}{s[m.end(1):]}"
             hints.append("把协议改成小写")
 
-        # 3) 协议后多余的斜杠、结尾多余的斜杠
+        # 3) 多余的斜杠：协议后 `////`、路径中间 `///admin`、结尾 `///`
         before = s
         s = re.sub(r"(?<=:)//{2,}", "//", s)
-        if s.count("/") > 1:
-            s = re.sub(r"/{2,}$", "", s)
+        m2 = re.match(r"^(https?://[^/]*)(/.*)$", s, re.I)
+        if m2:
+            head, path = m2.group(1), m2.group(2)
+            # 原样结尾就是重复斜杠（`///`、`//`）：那是手滑，不是根路径
+            tail_dup = bool(re.search(r"/{2,}$", s))
+            path = re.sub(r"/{2,}", "/", path)
+            if tail_dup:
+                path = "" if path == "/" else re.sub(r"/+$", "", path)
+            s = head + path
         if s != before:
             hints.append("收掉了重复的斜杠")
 

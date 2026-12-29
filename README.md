@@ -17,8 +17,8 @@
 - **人话层**——把工具原始输出压成「要紧 / 要处理 / 留意 / 没问题」四档结论表，附「所以呢 / 下一步做什么」；零参数开场，不给靶机也照样能问
 - **防呆层**——地址写坏当场修、`localhost` 陷阱当场说破、预算换算成「够不够打深」、报告自述「范围与方法」：没打到的算「没看」，不算「没有」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
-- **纯 Python 标准库**——零第三方依赖；456MB 镜像开机即解题
-- **242 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
+- **244 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -119,7 +119,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            242 项
+tests/            244 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
