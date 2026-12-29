@@ -247,8 +247,6 @@ class Driver:
         # 互相覆盖，只有最后一个 unique_code 匹配、写回时有时无 → 多旗状态
         # 判定随机化。改成按 code 索引：各 worker 各写各键，无竞态。
         self._active_chs: dict = {}
-        # 每趟解题入口快照的"还差几面旗"（status 判定口径，见 _solve_challenge）
-        self._pass_need: dict = {}
         # 槽位治理：start 成功但未成功 close 的 code（close 失败会泄漏活跃槽位，
         # 平台上限 3 道；槽位满时先回收这些泄漏容器再重试 start）
         self._leaked: set = set()
@@ -622,6 +620,27 @@ class Driver:
         with self._lock:
             rec = self.results.get(code) or {}
             return bool(rec.get("flags"))
+
+    def _landed_total(self, code: str, ch) -> int:
+        """本题**已受理旗总数**（跨趟并集口径），用来跟 ch.flag_count 比。
+
+        跟 _has_landed_flags 的「有没有」不同，这里要的是「几面」。两个来源
+        取 max：
+          * self._live_flags[code] —— _report_flag 记的本题已收旗字符串并集，
+            跨趟不清空（watchdog 击杀 / solver 崩溃 / 重解都不丢）；
+          * ch.correct_flag_count —— 平台计数，_report_flag 每次裁决都写回。
+            driver 起来之前平台就计过分的旗，我们没见过它们的字符串，
+            只能靠这个计数兜住。
+        任一都是真下界、且都不会超过平台真值，所以 max 即真值。
+
+        为什么不拿它跟"本趟还差几面"比：_live_flags 是并集，本趟没交出新旗时
+        上一趟的旗也在里面，拿并集长度去够 need（趟初剩余）必然虚高 ——
+        2 旗题 pass0 收 A、pass1 零新旗，会被判成 solved。
+        """
+        with self._lock:
+            n_live = len(self._live_flags.get(code) or [])
+        n_ch = int(getattr(ch, "correct_flag_count", 0) or 0)
+        return max(n_live, n_ch)
 
     def _attempt_cap(self, code: str) -> int:
         """同题尝试上限：已落旗的题给 max_attempts，零旗题给
@@ -1031,12 +1050,11 @@ class Driver:
         code = ch.unique_code
         self._active_code = code
         self._active_chs[code] = ch
-        # 专家 review（二轮）#1：status 判定要在入口快照"还差几面"——
-        # _report_flag 会实时写回 ch.correct_flag_count，拿实时 remaining_flags
-        # 和本趟收数比会把 2 旗题收 1 面误判成 solved。快照后全趟用这个口径，
-        # 与 solver 停旗判据（baseline + 收数 >= flag_count）等价。
+        # 专家 review（二轮）#1：入口快照"还差几面"，供本趟的 partial 接力提示
+        # 用（_partial_note 要告诉 solver 这趟还差几面）。
+        # status 判定不用它——见 _landed_total：_live_flags 是跨趟并集，
+        # 跟"趟初剩余"比会把上一趟的旗当本趟新收。
         need = ch.remaining_flags
-        self._pass_need[code] = need
         # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining）：
         # 首轮快扫用短预算（first_pass_min/max），后续轮次按常规上下限，
         # 且已落旗的 partial 题下限乘 partial_budget_mult。
@@ -1268,8 +1286,11 @@ class Driver:
             outcome["steps"] = report.get("steps")
             with self._lock:
                 self._auto_submits += int(report.get("auto_submits") or 0)
-            outcome["status"] = ("solved" if ch.flag_count and
-                                 len(outcome["flags"]) >= need
+            # status 口径：本题已受理旗总数（跨趟并集）vs 总旗数。
+            # flag_count=0（无记分牌的渗透题）一律不按旗判 solved。
+            _total = int(getattr(ch, "flag_count", 0) or 0)
+            outcome["status"] = ("solved" if _total
+                                 and self._landed_total(code, ch) >= _total
                                  else "partial")
         with self._lock:
             self._abandons.pop(code, None)
@@ -1297,8 +1318,12 @@ class Driver:
         # partial_recovery_extra（分钟）——原来的 20% 预留对 partial 只有
         # ~2 分钟，第二跳根本来不及打。
         if outcome["flags"]:
+            # 还差几面 = 总旗数 - 已受理总数（同样是总口径；拿 need 减并集长度
+            # 会把上一趟的旗当本趟新收减掉，永远算成 0）。
+            _total_left = int(getattr(ch, "flag_count", 0) or 0)
             knowledge += self._partial_note(
-                outcome["flags"], max(0, need - len(outcome["flags"])))
+                outcome["flags"],
+                max(0, _total_left - self._landed_total(code, ch)))
         recover_budget = min(600.0, self.time_left(), max(0.0, deadline - time.time()))
         if outcome["flags"] and self.cfg.partial_recovery_extra > 0:
             extra = min(600.0, self.time_left(),
@@ -1401,8 +1426,10 @@ class Driver:
                                 report2 = {"flags_accepted": []}
                             merged = list(dict.fromkeys(outcome["flags"] + report2["flags_accepted"]))
                             outcome["flags"] = merged
-                            # 完成判定统一用入口快照 need 口径（与主流程一致）
-                            if len(merged) >= need:
+                            # 完成判定：已受理总数 vs 总旗数（与主流程一致）
+                            _total2 = int(getattr(ch, "flag_count", 0) or 0)
+                            if (_total2
+                                    and self._landed_total(code, ch) >= _total2):
                                 outcome["status"] = "solved"
 
         # 经验归档：解出即蒸馏三账本为可复用 digest
@@ -1536,9 +1563,9 @@ class Driver:
             self._auto_submits += sum(
                 int((box.get("report") or {}).get("auto_submits") or 0)
                 for box in boxes)
-        # 完成判定统一用入口快照 need 口径（与主流程/recovery 一致）
-        _need = self._pass_need.get(code, ch.remaining_flags)
-        if len(merged) >= _need:
+        # 完成判定：已受理总数 vs 总旗数（与主流程/recovery 一致）
+        _total3 = int(getattr(ch, "flag_count", 0) or 0)
+        if _total3 and self._landed_total(code, ch) >= _total3:
             outcome["status"] = "solved"
 
     # ------------------------------------------------------------------ run

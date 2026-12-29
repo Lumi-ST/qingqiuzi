@@ -859,5 +859,164 @@ class PrefixHarvest(unittest.TestCase):
             ex.shutdown_background()
 
 
+# ------------------------------------------------- 跨趟旗数口径（复查第六轮）
+class _TwoFlagFC:
+    """2 旗题。flag{a} / flag{b} 皆真值；correct_flag_count 跟平台一样推进。"""
+
+    def __init__(self):
+        self.correct = 0
+        self.submitted: list = []
+
+    def _challenge(self) -> Challenge:
+        c = _ch(flag_count=2)
+        c.correct_flag_count = self.correct
+        c.container_status = "available"
+        return c
+
+    def list_challenges(self):
+        return [self._challenge()]
+
+    def start_challenge(self, code):
+        return StartResult(code, ["127.0.0.1:9301"])
+
+    def submit_flag(self, code, flag):
+        self.submitted.append(flag)
+        if flag == "flag{a}" and self.correct == 0:
+            self.correct = 1
+        ok = flag in ("flag{a}", "flag{b}")
+        return SubmitResult(ok, 50 if ok else 0, 50 * self.correct,
+                            self.correct, 2, 0 if (ok and flag == "flag{a}") else None)
+
+    def close_challenge(self, code):
+        return True
+
+    def get_hint(self, code):
+        return None
+
+
+class _OneFlagLLM:
+    """整场只交一面 flag{a}；之后再不交任何旗（复现"本趟零新旗"）。"""
+
+    def __init__(self):
+        self.flagged = False
+
+    def chat(self, messages, tools=None, **kw):
+        if not self.flagged:
+            self.flagged = True
+            return {"role": "assistant", "tool_calls": [
+                {"id": "f1", "type": "function",
+                 "function": {"name": "report_flag",
+                              "arguments": json.dumps({"flag": "flag{a}"})}}]}
+        return {"role": "assistant", "content": "nothing new", "tool_calls": []}
+
+
+class LandedTotalIsCrossPass(unittest.TestCase):
+    """_live_flags 是跨趟并集，完成判定必须拿它跟**总旗数**比。"""
+
+    def test_landed_total_is_the_union_size(self):
+        drv = _driver()
+        drv._live_flags["c1"] = ["flag{a}", "flag{b}"]
+        self.assertEqual(drv._landed_total("c1", _ch(flag_count=2)), 2)
+
+    def test_landed_total_counts_platform_preflagged_flags(self):
+        # driver 起来之前平台就计过分的旗我们没见过字符串——靠平台计数兜住
+        drv = _driver()
+        ch = _ch(flag_count=2, correct_flag_count=2)
+        self.assertEqual(drv._landed_total("c9", ch), 2)
+
+    def test_landed_total_never_exceeds_platform_truth(self):
+        # 平台预收 A,B；本趟重交 A（duplicate）→ 并集只有 A，不能把真值压小
+        drv = _driver()
+        drv._live_flags["c1"] = ["flag{a}"]
+        self.assertEqual(drv._landed_total("c1", _ch(flag_count=2,
+                                                    correct_flag_count=2)), 2)
+
+    def test_unknown_code_is_zero(self):
+        self.assertEqual(_driver()._landed_total("nope", _ch(flag_count=2)), 0)
+
+
+class PartialPassWithNoNewFlag(unittest.TestCase):
+    """2 旗题 pass0 收 flag{a}、pass1 零新旗 -> 必须仍是 partial。
+
+    旧码拿 `_live_flags` 并集的长度去够 need（趟初剩余 = 1），
+    上一趟的旗被当本趟新收，1 >= 1 判 solved —— 刚做好的 partial 专项打折。
+    """
+
+    def _two_passes(self):
+        fc = _TwoFlagFC()
+        llm = _OneFlagLLM()
+        work = tempfile.mkdtemp(prefix="tsec-r4-pt-")
+        drv = Driver(_cfg(workdir=work, state_dir=os.path.join(work, ".state"),
+                          total_minutes=60, max_steps_per_challenge=3,
+                          no_info_exit_steps=0, cockpit_routes=0),
+                     llm=llm)
+        drv.client = fc
+        drv.deadline_ts = time.time() + 3600
+        out0 = drv._solve_challenge(fc.list_challenges()[0], remaining_count=1)
+        out1 = drv._solve_challenge(fc.list_challenges()[0], remaining_count=1)
+        return drv, fc, out0, out1
+
+    def test_first_pass_is_partial(self):
+        _drv, _fc, out0, _out1 = self._two_passes()
+        self.assertEqual(out0["flags"], ["flag{a}"])
+        self.assertEqual(out0["status"], "partial")
+
+    def test_second_pass_stays_partial(self):
+        drv, fc, _out0, out1 = self._two_passes()
+        # 并集没丢（证据保住），但判定不能因此翻成 solved
+        self.assertEqual(out1["flags"], ["flag{a}"])
+        self.assertNotIn("flag{b}", fc.submitted)
+        self.assertEqual(out1["status"], "partial")
+        self.assertEqual(drv._landed_total("c1", fc.list_challenges()[0]), 1)
+
+    def test_results_record_partial_not_solved(self):
+        drv, fc, _out0, out1 = self._two_passes()
+        # 与 worker 同口径落盘（含"别用更薄的一轮覆盖"守卫）
+        with drv._lock:
+            drv.results["c1"] = out1
+        drv.save_results()
+        rec = json.loads(open(drv.results_path, encoding="utf-8").read())
+        self.assertEqual(rec["c1"]["status"], "partial")
+        solved = sum(1 for r in drv.results.values()
+                     if r.get("status") == "solved")
+        self.assertEqual(solved, 0)
+
+
+class CockpitMergeUsesTotalFlagCount(unittest.TestCase):
+    """驾驶舱合并分支同样是总口径：零新旗的路线不许把 partial 抬成 solved。"""
+
+    def test_cockpit_zero_new_flag_does_not_flip_to_solved(self):
+        fc = _TwoFlagFC()
+        work = tempfile.mkdtemp(prefix="tsec-r4-cp-")
+        drv = Driver(_cfg(workdir=work, state_dir=os.path.join(work, ".state"),
+                          total_minutes=60, max_steps_per_challenge=3,
+                          no_info_exit_steps=0, cockpit_routes=2),
+                     llm=_OneFlagLLM())
+        drv.client = fc
+        drv.deadline_ts = time.time() + 3600
+        ch = fc.list_challenges()[0]
+        drv._active_chs["c1"] = ch
+        with drv._lock:
+            drv._live_flags["c1"] = ["flag{a}"]
+        ch.correct_flag_count = 1
+        outcome = {"code": "c1", "flags": ["flag{a}"], "status": "partial",
+                   "attempts": 1}
+        drv._cockpit_fanout(ch, "c1", ["127.0.0.1:9301"], "", "", "",
+                            outcome, 120.0)
+        self.assertEqual(outcome["flags"], ["flag{a}"])
+        self.assertEqual(outcome["status"], "partial")
+
+    def test_all_three_sites_compare_against_flag_count(self):
+        """主流程 / recovery / 驾驶舱三处口径必须一致，且都不许再用 need。"""
+        src = open(os.path.join(ROOT, "src", "driver.py"),
+                   encoding="utf-8").read()
+        self.assertIn("self._landed_total(code, ch) >= _total", src)
+        self.assertIn("self._landed_total(code, ch) >= _total2", src)
+        self.assertIn("self._landed_total(code, ch) >= _total3", src)
+        self.assertNotIn("_pass_need", src)
+        # partial 提示的 remaining 也是总口径
+        self.assertIn("_total_left - self._landed_total(code, ch)", src)
+
+
 if __name__ == "__main__":
     unittest.main()

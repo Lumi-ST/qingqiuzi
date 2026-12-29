@@ -625,6 +625,52 @@ bug，一个只核「声称 vs 代码 vs 测试」）。**两人独立收敛到�
 时钟 token 不算进展、四个新旋钮**经 `from_env` 的 env 名**解析、
 注入超额留痕、`_cockpit_fanout(steps_cap=)` 接线。
 
+### 第六轮：跨趟旗数口径（partial 题被误判 solved）
+
+用户自己复现的一条，396 项测试全绿也没抓到——**没有测试覆盖「多趟 partial +
+本趟零新旗」**。
+
+`_live_flags[code]` 存的是整题历史上已受理的旗，**永不按趟清空**；而
+`_solve_challenge` 入口的 `need = ch.remaining_flags` 是**本趟开始时还差几面**。
+`outcome["flags"]` 又是「本趟收旗 ∪ `_live_flags`」的并集。三者口径不齐：
+
+```
+2 旗题，pass0 收 flag{a}，pass1 不交新旗
+need = 2 - 1 = 1          # 趟初剩余
+len(outcome["flags"]) = 1  # 并集里是上一趟的 flag{a}
+1 >= 1  ->  solved          # 平台其实只有 1/2 旗
+```
+
+后果不止一个字段失真：8 个 partial 题进扫尾趟后，只要那趟没新收旗就被标
+solved → 跳过 recovery 与后续重试、归档技能、results/报表全部跟着错——
+等于把刚做好的 partial 专项打了折。
+
+**修法**：新增 `Driver._landed_total(code, ch)`——本题**已受理旗总数**，
+取 `len(_live_flags[code])` 与 `ch.correct_flag_count` 的 max。两个来源都是
+真下界、且都不超过平台真值：前者是 `_report_flag` 记的字符串并集（跨趟不丢），
+后者兜住「driver 起来之前平台就计过分的旗」（那种旗我们没见过字符串）。
+三处判定统一改成 `已受理总数 >= ch.flag_count`（总口径）：
+
+| 位置 | 旧 | 新 |
+|---|---|---|
+| 主流程 status | `len(outcome["flags"]) >= need` | `_landed_total >= _total` |
+| recovery 合并 | `len(merged) >= need` | 同上 |
+| 驾驶舱合并 | `len(merged) >= _pass_need.get(...)` | 同上 |
+| partial 提示 remaining | `max(0, need - len(flags))` | `max(0, _total - _landed_total)` |
+
+`_pass_need` 随之删除（唯一读点就是驾驶舱那处 fallback）；入口的 `need`
+保留，它本来就是给 `_partial_note` 用的「这趟还差几面」，语义正确。
+
+`flag_count == 0`（无记分牌的渗透题）三处一律不按旗判 solved——原先只有
+主流程有这个守卫，recovery/驾驶舱会在 `need == 0` 时当场判 solved。
+
+新增 9 项（→ **405 项**）：`_landed_total` 四条（并集大小 / 平台预收旗兜住 /
+不超过真值 / 未知 code）、两趟 partial 三条（pass0 partial、pass1 仍 partial
+且并集不丢、results.json 记 partial 且 solved=0）、驾驶舱零新旗不翻 solved、
+三处口径接线一致（源码断言，防以后再长出第四处）。
+
+**验真**：把三处判定临时退回旧写法，这 9 项里 **4 条 FAIL**——不是壳测试。
+
 ### 本轮出包实测
 
 镜像从 1.91GB 涨到 **3.72GB**（P1-2 的 gcc/gdb/JRE/tshark/hashcat 拖的），
