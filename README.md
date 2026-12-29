@@ -15,7 +15,7 @@
 - **步骤白话流**——每一步配一句人话（确定性映射，零 token、每步必有）：运行日志 / `events.jsonl` / 报表页时间线 / 渗透报告四处同源
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；456MB 镜像开机即解题
-- **192 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **205 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -32,7 +32,7 @@ python3 mock/mock_platform.py &
 AGENT_DRY_RUN=1 python3 src/main.py
 ```
 
-平台托管模式：上传 `agent-tencent.tar.gz`（`docker save … | gzip`）+ `.env`
+平台托管模式：上传 `tencent.tar.gz`（`docker save … | gzip`）+ `.env`
 配对，镜像启动自动解题。
 
 ## 两个镜像，一套大脑
@@ -44,12 +44,20 @@ AGENT_DRY_RUN=1 python3 src/main.py
 | | 腾讯平台版 | 公司内部渗透版 |
 |---|---|---|
 | 镜像 | `qingqiuzi:latest` / `tsec-agent:latest` | `qingqiuzi-pentest:latest` |
-| tar | `agent-tencent.tar.gz` | `agent.tar.gz` |
+| tar | `tencent.tar.gz` | `pentest.tar.gz` |
 | 入口 | `docker/entrypoint.sh` | `docker/entrypoint-pentest.sh` |
 | 契约 | 开机自动解题：对账 → 调度 → 关容器 → 崩了自动重启 | 无平台契约：`PENTEST_TARGET` 打一枪出报告；没给靶机且有 TTY 就进 bash 工作台 |
 | 必填 env | `BENCHMARK_BASE_URL` / `BENCHMARK_TOKEN` / `AGENT_*` | 只有 `AGENT_API_KEY` / `AGENT_MODELS` |
-| 产物 | `results.json` + `events.jsonl` + 报表页 | `pentest_report.md` + `notes_pentest.md` 三账本 |
+| 产物 | `results.json` + `events.jsonl` + 报表页 | `pentest_report.md`（分层：人话结论 + 技术细节）+ `notes_pentest.md` 三账本 |
 | 停止判据 | 收满 `flag_count` 面旗 | 打满预算/步数（`flag_count=0`，渗透是持续探索） |
+
+两边**独立构建、独立发版**——改了一边不必重建另一边（共享的 apt/pip/nuclei/
+知识库层靠 Docker 缓存复用，各约 40 秒）：
+
+```bash
+bash scripts/build-pentest.sh    # -> pentest.tar.gz   公司内部渗透版
+bash scripts/build-tencent.sh    # -> tencent.tar.gz   腾讯平台版
+```
 
 内部版复用同一批件——`ToolExecutor` 的全部工具、`LLMClient` 的回退链与
 无工具降级、`load_knowledge` 的维度选册、`Driver._auto_recon` 的增强侦察、
@@ -106,7 +114,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            192 项
+tests/            205 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
