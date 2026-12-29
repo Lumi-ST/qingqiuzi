@@ -443,8 +443,8 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
 
 ### 已完成（第三轮专家 review——14 条逐条验真后全修）
 
-> 逐条问"是不是真 bug"：3 条数据流真 bug、6 条人话层规则 bug、
-> 3 条赛台残味、2 条文档与草稿。**全部验真，全部修完**。
+> 逐条问"是不是真 bug"：3 条数据流真 bug、6 条人话层规则 bug（外加顺手补的
+> 1 条缺口）、3 条赛台残味、2 条文档与草稿。**全部验真，全部修完**。
 
 - **`## TRIED` 被当漏洞**（最伤的一条）。三账本的 TRIED 段记的是"试过没成"，
   人话层照扫就报出「默认口令能进」（`admin/admin -> fail`）和「代码仓库能被
@@ -459,7 +459,9 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
   `notes_pentest.md` 在两个靶之间共用。新增 `pentest.code_for_target()`
   （剥协议与路径、留 host+port、非法字符换 `-`、推不出回落 `pentest`）
   + CLI `--code` + `PENTEST_CODE` + `run_local_pentest.sh` 透传。
-- **人话层规则 bug 六条**，其中三条是"永不触发"型：
+- **人话层规则 bug 六条 + 一条缺口**，其中三条是"永不触发"型：
+  - **缺口**：22/SSH 原先一句不出——最常见的一扇门在报告里沉默，读者会
+    以为报告坏了。补一条 `info` 档规则（`_port(22)` 或 `ssh`）。
   - `Set-Cookie` 缺 HttpOnly：旧正则要求值里再出现 "cookie" 才触发 → 改成按行判。
   - 「只看到 HTTP」的全文前瞻：`_https_seen()` 先剔否定式提及，否则
     「没看到 HTTPS」把自己噎住——https 明明在场也说缺。
@@ -486,7 +488,7 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
   ——人话层是报告的第一节，不该因为一条规则炸掉整份报告。
 - 删掉 5 个本地过期构建草稿（canonical 是 tracked 的 `scripts/build-*.sh`），
   `.gitignore` 补 `.build*.sh` / `.cmsg*.txt` / `.smoke*` 等草稿点文件。
-- 331 tests OK；README 同步（测试计数、`--code`/`PENTEST_CODE`、
+- 332 tests OK；README 同步（测试计数、`--code`/`PENTEST_CODE`、
   「三条容易误报的线」小节、`--chat` 预算、三处措辞钩子表）。
 
 ### 待办（v0.2+）

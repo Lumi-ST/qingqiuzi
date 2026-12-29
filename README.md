@@ -1,4 +1,4 @@
-# 青丘子 (Qingqiuzi)
+﻿# 青丘子 (Qingqiuzi)
 
 九尾狐学者——腾讯 TSecBench 网络攻防评测的自研解题 Agent。
 
@@ -20,7 +20,7 @@
 - **findings 模型**——一条发现带档位 / 类别 / 位置 / 凭什么 / 怎么修，按（位置, 类别, 载荷）去重，模型判的档位与证据独立看差得多时自动标「复核」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
-- **331 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **332 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -140,7 +140,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            331 项
+tests/            332 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```

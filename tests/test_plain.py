@@ -187,6 +187,13 @@ class PortAndStatusContext(unittest.TestCase):
         for t in texts:
             self.assertTrue(plain.review(t), f"{t!r} 一条都没报")
 
+    def test_ssh_is_named_not_silent(self):
+        # 22/SSH 是最常见的一扇门：报告里对着它一句话不说，读者会以为报告坏了。
+        for text in ("开放 22/tcp，SSH 服务在跑", "22/tcp open ssh",
+                     "ssh port 22 is open"):
+            hit = [n.what for n in plain.review(text) if "SSH" in n.what]
+            self.assertTrue(hit, f"{text!r} 该报出含「SSH」的那条")
+
 
 class CookieAndHttps(unittest.TestCase):
     def test_set_cookie_without_httponly_fires(self):
