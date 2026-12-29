@@ -707,3 +707,54 @@ sshpass/gdb/ffuf/exiftool/tshark/hashcat/proxychains4/telnet 全部就位，
       重复密钥 XOR + RC4 + 两级链，逐配方回放验证；crypto_probe 工具暴露给模型）
 - [ ] LLM 脚本闭环 ≤3 轮（生成脚本→受限执行→输出回灌）——crypto_probe 之后的
       第二步：确定性管线解不动时，模型写脚本在受限执行里跑、输出回灌再决策
+
+## 第五轮：演示实测抓出的三个缺陷（渗透版 vs 平台版）
+
+用户问了一句「不是渗透测试吗？这是啥？」——之前看的报表页跑的是**平台版**
+（`driver.py` + 计分牌 + 50 题队列），不是 `src/pentest.py` 那条**渗透版**。
+两个入口共用同一套 Solver/ToolExecutor，但**产物口吻不同**：平台版有平台
+裁决（`report_flag` = 交上去等判分），渗透版没有（`report_flag` = 记一条发现）。
+
+把渗透版也做成能看的报表（`.demo_pentest.py` → `pentest_report.html`）当场
+暴露三处口吻/内容缺陷。**这三处都是"实测才看得见"的**：单元测试全绿，
+因为每处都恰好落在两张表的缝里。
+
+- **步骤流的赛台口吻漏进渗透报告**（`steps.describe_step` 新增 `plain` 入参）。
+  `PentestSolver` 的 `FRAMING` / `RUNTIME_FRAMING` / `TOOL_REFRAMING` 三张口吻表
+  各有防漂移哨兵，唯独漏了**第四张**：`steps.TOOL_PLAIN` 里 `report_flag` 写着
+  「把挖到的东西交上去，看平台怎么判」，原样出现在渗透报告「步骤流」里，
+  跟同一份报告的 `TOOL_REFRAMING` 自相矛盾。
+  修法是 `describe_step(name, args, plain=None)` 收一张**覆盖表**，
+  `PentestSolver.STEP_PLAIN` 经 `Solver.step_plain` 透下去。
+  **做成入参而不是改写模块字典**：一个进程里平台版与渗透版都会跑
+  （unittest 就是），模块级改写会互相串、谁先跑谁赢，测试顺序能决定结果。
+- **发现清单出五栏全空的行**（`findings.Findings.table()`）。
+  `write_report` 的注释一直写着「五栏全空的一条都不该有——那是报告写了但
+  没人能照着做的来源」，可 `table()` 只滤「一行都没有」。演示里模型报了两条
+  裸载荷（`db_pass='hunter2'` / `flag{…}`，没有 kind/where/evidence/fix），
+  就出了两行 `| 没判 | — | — | — | — |`——正是那句注释点名要避免的东西。
+  现在过滤条件是「kind/where/evidence/fix 四栏至少填了一栏」；档位是
+  `table_row` 的占位列，不算实料。
+- **人话层认不出带前缀的凭据命名**（`plain.RULES`）。原正则
+  `(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S+`
+  对 `db_pass='hunter2'` 一条不中——而这恰恰是「客户一查就倒」的典型条目：
+  演示里发现报了，人话结论表里却没有它。现在加可选前缀
+  `(?:[a-z0-9]+[_-])?`。**左边界用 `(?<![a-z0-9])` 而不是 `\b`**：
+  `bypass = 1` 里的 "pass" 前面是字母要挡掉，`db_pass=` 里的前面是下划线
+  要放行——`\b` 两头都管不住（这坑 `plain.py` 里另一条中文规则早就踩过）。
+
+**测试 405 → 423**，每处都做了**退回验真**（把修复退回旧写法 → 对应测试
+必须 FAIL），五条突变全部咬住，没有壳测试：
+
+| 缺陷 | 新测试 | 退回后 |
+|---|---|---|
+| 步骤口吻 | `test_steps.PerModeWording` ×5（含 `Solver._note_step` 接线） | 3 FAIL |
+| 渗透版口吻表 | `test_pentest.PentestStepPlain` ×5（键必须真在 `TOOL_PLAIN`） | 1 FAIL + 1 ERROR |
+| 五栏全空行 | `test_findings.Output` ×4 | 3 FAIL |
+| 凭据前缀 | `test_plain.DefaultCredentialWording` ×4 | 1 FAIL |
+
+写测试的过程本身又抓出 `PentestSolver.__init__` 两个真 bug：
+① `step_plain=` 关键字透给 `Solver.__init__` 会 `TypeError`（得先摘 kw）；
+② 基线写成 `dict(self.step_plain)`——`Solver.__init__` 刚把实例属性设成 `{}`，
+读到的是那个空壳，**整张类表丢失**，得读 `type(self).STEP_PLAIN`。
+这两条正是「先写测试再验真」的价值：不是补壳，是真咬出了东西。

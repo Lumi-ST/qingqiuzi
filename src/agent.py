@@ -343,6 +343,10 @@ class Solver:
         # 时间线用），step_feed 自己留一份（渗透版报告用）。见 _note_step。
         self.on_step = on_step
         self.step_feed: list = []
+        # 步骤白话解的本模式覆盖表（见 steps.describe_step 的 plain 参数）。
+        # 平台版留空 = 用 steps.TOOL_PLAIN 的赛台口吻；渗透版在子类里换掉
+        # "看平台怎么判"那句——渗透版没有平台。
+        self.step_plain: dict = {}
         self.temperature = temperature   # 二轮/recovery 调高以换攻击多样性
         self.model_override = model_override  # 升级模型：非空时优先于配置链
         self.hint_frac = hint_frac        # 卡壳取 hint 的步数阈值（driver 按难度注入）
@@ -1026,7 +1030,8 @@ class Solver:
         （渗透版报告用）、on_step 回调（driver 落 events.jsonl，报表页时间线
         用）。给人看的，所以永不抛——白话解坏了不该拖垮解题。
         """
-        label = describe_step(name, args)
+        label = describe_step(name, args,
+                              plain=getattr(self, "step_plain", None))
         rec = {"code": self.code, "tool": name or "?", "plain": label,
                "step": self.steps + 1}
         self.step_feed.append(rec)

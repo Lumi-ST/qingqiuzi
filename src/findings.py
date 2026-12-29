@@ -230,10 +230,18 @@ class Findings:
         return [f.line() for f in self.ranked()]
 
     def table(self) -> list:
-        """markdown 发现清单表（客户交付物的骨架）。"""
+        """markdown 发现清单表（客户交付物的骨架）。
+
+        五栏全空（只剩"没判"这个占位）的行不出表：write_report 的注释写着
+        「五栏全空的一条都不该有——那是报告写了但没人能照着做的来源」，
+        可原来只滤"一行都没有"。本地演示实测：模型报两条裸载荷
+        （`db_pass='hunter2'` / `flag{…}`，没有 kind/where/evidence/fix）
+        就出两行 `| 没判 | — | — | — | — |`，正是那句注释点名要避免的东西。
+        """
         head = ["| 档位 | 类别 | 位置 | 凭什么 | 怎么修 |",
                 "|---|---|---|---|---|"]
-        rows = [f.table_row() for f in self.ranked()]
+        rows = [f.table_row() for f in self.ranked()
+                if (f.kind or f.where or f.evidence or f.fix)]
         return head + rows if rows else []
 
     def summary(self) -> str:

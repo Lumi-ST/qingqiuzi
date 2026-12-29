@@ -169,6 +169,40 @@ class Output(unittest.TestCase):
     def test_lines_for_the_human_table(self):
         self.assertTrue(self._some().lines())
 
+    def test_fully_empty_row_does_not_reach_the_table(self):
+        """五栏全空的一条都不该出表。
+
+        write_report 的注释一直这么写着，可 table() 原来只滤"一行都没有"。
+        本地演示实测：模型报两条裸载荷（没有 kind/where/evidence/fix）就出
+        两行 `| 没判 | — | — | — | — |`——报告写了但没人能照着做。
+        """
+        fs = self._some()
+        fs.add("c1", "flag{hunter2}", {})                      # 五栏全空
+        fs.add("c1", "db_pass='hunter2'", {})
+        rows = fs.table()
+        self.assertEqual(len(rows), 2 + 2)                     # 只剩真发现
+        self.assertNotIn("| 没判 | — | — | — | — |", rows)
+
+    def test_one_filled_column_is_enough_to_stay(self):
+        """只填了一栏也算发现——滤的是全空，不是稀疏。"""
+        fs = fd.Findings()
+        fs.add("c1", "flag{x}", {"where": "/admin"})
+        rows = fs.table()
+        self.assertEqual(len(rows), 3)
+        self.assertIn("/admin", rows[2])
+
+    def test_severity_alone_does_not_rescue_an_empty_row(self):
+        """档位是 table_row 的占位列，不算"有内容"——否则过滤形同虚设。"""
+        fs = fd.Findings()
+        fs.add("c1", "flag{x}", {"severity": "high"})
+        self.assertEqual(fs.table(), [])
+
+    def test_all_empty_yields_no_table_at_all(self):
+        """整份都没有实料时宁可不画表，别给客户一张空骨架。"""
+        fs = fd.Findings()
+        fs.add("c1", "flag{x}", {})
+        self.assertEqual(fs.table(), [])
+
     def test_as_dict_roundtrip(self):
         d = next(iter(self._some())).as_dict()
         self.assertEqual(set(d), {"flag", "kind", "severity", "where",

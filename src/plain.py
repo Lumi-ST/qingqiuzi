@@ -220,7 +220,15 @@ RULES: tuple = (
      "拿到一个标记（flag）",
      "这是记分牌：说明这条路确实走通了，不是猜的",
      "照这条路的思路继续往里挖"),
-    (r"(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S+", "warn",
+    # 凭据形状。原来只列 password/passwd/pwd/secret/token/api_key——
+    # `db_pass='hunter2'` 这类**带前缀的常见命名**（db_pass / user_pass /
+    # mysql_pass）一条都不命中，而它恰恰是"客户一查就倒"的典型条目
+    # （本地演示实测：报了发现，人话结论表里却没有它）。
+    # 左边界用 (?<![a-z0-9]) 而不是 \b：`bypass = 1` 里的 "pass" 前面是
+    # 字母，必须挡掉；`db_pass=` 里的 "pass" 前面是下划线，要放行。
+    (r"(?<![a-z0-9])(?:[a-z0-9]+[_-])?"
+     r"(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|credential)"
+     r"\s*[:=]\s*\S+", "warn",
      "看到一串凭据/密钥",
      "凭据一旦露出来就等于发出去了——拿到的人不必再猜",
      "确认它的权限范围，能轮换的就轮换"),

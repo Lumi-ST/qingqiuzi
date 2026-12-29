@@ -146,16 +146,28 @@ def _detail(name: str, args: dict) -> str:
     return ""
 
 
-def describe_step(name: str, args: dict | None = None) -> str:
-    """一个工具调用 -> 一句白话。这是本模块唯一的公开入口。"""
+def describe_step(name: str, args: dict | None = None,
+                  plain: dict | None = None) -> str:
+    """一个工具调用 -> 一句白话。这是本模块唯一的公开入口。
+
+    `plain`：本模式对 TOOL_PLAIN 的覆盖表。渗透版没有平台，"看平台怎么判"
+    是赛台口吻——PentestSolver 用 STEP_PLAIN 传进来换掉那句。做成入参而
+    不是改模块字典，是因为一个进程里两种模式都可能跑（unittest），
+    模块级改写会互相串。
+    """
     try:
         args = args if isinstance(args, dict) else {}
         if not name:
             return "（不明工具调用）"
+        table = TOOL_PLAIN
+        if plain:
+            table = dict(TOOL_PLAIN)
+            table.update({k: v for k, v in plain.items() if v})
         if name == "shell":
             return _shell_plain(_shell_command(args))
-        base = TOOL_PLAIN.get(name) or f"调用工具 {name}"
+        base = table.get(name) or f"调用工具 {name}"
         detail = _detail(name, args)
         return f"{base}：{detail}" if detail else base
     except Exception:                                       # noqa: BLE001
-        return TOOL_PLAIN.get(name) or "敲一条命令"
+        return (TOOL_PLAIN.get(name) if not plain else
+                (plain.get(name) or TOOL_PLAIN.get(name))) or "敲一条命令"

@@ -255,6 +255,42 @@ class DefaultCredentialWording(unittest.TestCase):
             self.assertIn("用默认/常见账号密码就能进",
                           [n.what for n in plain.review(text)], text)
 
+    def test_prefixed_credential_names_fire(self):
+        """带前缀的凭据命名（db_pass / user_pass）必须命中。
+
+        原正则只列裸 password/passwd/pwd，`db_pass='hunter2'` 一条不中——
+        而这恰恰是客户一查就倒的典型条目。本地演示实测：报了发现，
+        人话结论表里却没有它。
+        """
+        for text in ("db_pass='hunter2'", "user_pass = s3cr3t",
+                     "mysql_secret: hunter2", "api_token=abc123"):
+            self.assertIn("看到一串凭据/密钥",
+                          [n.what for n in plain.review(text)], text)
+
+    def test_bare_credential_still_fires(self):
+        for text in ("password: hunter2", "passwd=hunter2",
+                     "secret = abc", "token: abc"):
+            self.assertIn("看到一串凭据/密钥",
+                          [n.what for n in plain.review(text)], text)
+
+    def test_assignment_shape_is_required(self):
+        """只要求 `[: =]` 的赋值形状——裸提一个词不算凭据泄露。"""
+        for text in ("the db_pass was mentioned", "mysql_pass hunter2",
+                     "rotate your password", "token bucket algorithm"):
+            self.assertNotIn("看到一串凭据/密钥",
+                             [n.what for n in plain.review(text)], text)
+
+    def test_bypass_does_not_count_as_pass(self):
+        """左边界要挡掉 `bypass = 1`：里面含 "pass"，但不是口令。
+
+        用 `\\b` 挡不住——`bypass` 里 pass 前面是字母，边界本来就不成立；
+        而 `db_pass=` 里 pass 前面是下划线，`\\b` 也不成立。所以左边界必须
+        是字符类否定，两个方向同时管住。
+        """
+        for text in ("SQL injection bypass = 1", "bypass=1", "bypassed"):
+            self.assertNotIn("看到一串凭据/密钥",
+                             [n.what for n in plain.review(text)], text)
+
     def test_no_stray_english_in_user_facing_text(self):
         """用户可见文案里不许夹英文单词（"sometimes" 真漏过一回）。
 

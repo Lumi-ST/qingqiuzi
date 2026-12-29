@@ -236,5 +236,81 @@ class ReportRendering(unittest.TestCase):
         self.assertIn("步骤 (1)", chips)
 
 
+class PerModeWording(unittest.TestCase):
+    """一个进程里两种模式都会跑：覆盖表必须是入参，不能改写模块字典。
+
+    渗透版没有平台裁决，report_flag 的白话解"看平台怎么判"是赛台口吻。
+    原先唯一的修法是把 PentestSolver 的词写回 TOOL_PLAIN——于是平台版
+    的报表也会被串改，而且谁先跑谁赢，测试顺序能决定结果。
+    """
+
+    def test_plain_argument_overrides_one_tool(self):
+        before = dict(TOOL_PLAIN)
+        out = describe_step("report_flag", {"flag": "flag{x}"},
+                            plain={"report_flag": "记成一条发现"})
+        self.assertTrue(out.startswith("记成一条发现："), out)
+        self.assertIn("flag{x}", out)
+        # 覆盖只影响这一次调用
+        self.assertEqual(TOOL_PLAIN, before)
+        self.assertIn("看平台怎么判", describe_step("report_flag",
+                                                    {"flag": "flag{x}"}))
+
+    def test_override_is_scoped_to_one_tool(self):
+        """覆盖表只换指定的那一项，别把别的工具也拖下水。"""
+        out = describe_step("shell", {"command": "nmap -sV 10.0.0.5"})
+        self.assertIn("扫一遍目标", out)
+        out2 = describe_step("shell", {"command": "nmap -sV 10.0.0.5"},
+                             plain={"report_flag": "记成一条发现"})
+        self.assertEqual(out, out2)
+
+    def test_empty_override_is_noop(self):
+        self.assertEqual(
+            describe_step("report_flag", {"flag": "f"}),
+            describe_step("report_flag", {"flag": "f"}, plain={}))
+        # 值为 None 的键也不该把原句换成 None
+        out = describe_step("report_flag", {"flag": "f"},
+                            plain={"report_flag": None})
+        self.assertIn("看平台怎么判", out)
+
+    def test_fallback_branch_also_honours_override(self):
+        """未登记的工具名走兜底，覆盖表同样得生效。"""
+        out = describe_step("brand_new_tool", {},
+                            plain={"brand_new_tool": "记成一条发现"})
+        self.assertTrue(out.startswith("记成一条发现"), out)
+
+    def test_solver_step_plain_wiring(self):
+        """Solver 必须把 self.step_plain 透给 describe_step。
+
+        壳测试：真 Solver 的 _note_step 走一遍，别只断言属性存在。
+        """
+        import inspect
+
+        import agent as agent_mod
+        src = inspect.getsource(agent_mod)
+        self.assertIn("step_plain", src)
+        seen = []
+        real = agent_mod.describe_step
+
+        def spy(name, args=None, plain=None):
+            seen.append(plain)
+            return real(name, args, plain=plain)
+
+        agent_mod.describe_step = spy
+        try:
+            s = Solver.__new__(Solver)
+            s.step_plain = {"report_flag": "记成一条发现"}
+            s.step_feed = []
+            s.code = "c1"
+            s.steps = 0
+            s.on_step = None
+            s.log = None
+            agent_mod.Solver._note_step(s, "report_flag", {"flag": "flag{x}"})
+        finally:
+            agent_mod.describe_step = real
+        self.assertTrue(seen, "describe_step 没被调用")
+        self.assertEqual(seen[-1], {"report_flag": "记成一条发现"})
+        self.assertEqual(s.step_feed[-1]["plain"], "记成一条发现：flag{x}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
