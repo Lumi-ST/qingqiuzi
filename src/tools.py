@@ -12,6 +12,7 @@ Design rules (learned from long-horizon autonomous agents):
 """
 from __future__ import annotations
 
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -28,6 +29,7 @@ import urllib.request
 from pathlib import Path
 
 import crypto
+from toolext import ToolExtras
 
 MAX_OUTPUT = 24_000          # chars per tool result
 MAX_HTTP_BODY = 262_144     # bytes read from an HTTP response
@@ -50,6 +52,67 @@ def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
     head = text[: limit // 2]
     tail = text[-limit // 2 :]
     return f"{head}\n...[{len(text) - limit} chars truncated]...\n{tail}"
+
+
+# ------------------------------------------------------- http 请求体编码
+# 后加的 files / json / form / raw 四条（专家 review P1）。抽成模块级纯函数：
+# 它们不碰网络也不碰进程，可以直接喂样例测——而"上传绕过"这类题的失败几乎
+# 全出在编码形状上（boundary 少一段、multipart 尾界多一个换行）。
+def _encode_multipart(files: dict):
+    """{name: (filename, content, ctype)} 或 {name: content} -> (bytes, boundary)。
+
+    只支持一层字段 + 文件，够用：上传题要的就是"把这张图交上去"。
+    文件名/类型可省——省了就用 application/octet-stream，靶子照样收。
+    """
+    boundary = "----qzz" + hashlib.sha1(
+        repr(sorted(files.items(), key=lambda kv: str(kv[0]))).encode()
+    ).hexdigest()[:12]
+    parts: list = [b"--" + boundary.encode()]
+    for name, val in files.items():
+        if isinstance(val, (tuple, list)):
+            fname, content = str(val[0]), val[1] if len(val) > 1 else ""
+            ctype = str(val[2]) if len(val) > 2 else "application/octet-stream"
+            disp = (f'form-data; name="{name}"; filename="{fname}"')
+            head = (f"Content-Disposition: {disp}\r\n"
+                    f"Content-Type: {ctype}\r\n\r\n")
+        else:
+            content = val
+            head = f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+        parts.append(head.encode("utf-8"))
+        parts.append(content.encode("utf-8")
+                     if isinstance(content, str) else bytes(content))
+        parts.append(b"--" + boundary.encode())
+    # 尾界后面必须是 CRLF（多一个换行就多一个空字段，有些解析器会读出错位）
+    body = b"\r\n".join(parts) + b"--\r\n"
+    return body, boundary
+
+
+def _parse_raw(raw: str, url: str):
+    """整条原始请求 -> (method, path, headers, body)。首行缺失回 None。"""
+    text = str(raw or "").strip("\n")
+    # rstrip("\r")：终端粘贴的原始请求常带 CRLF，首行末尾的 \r 会让
+    # 请求行正则整个 miss（\S+ 不吃 \r，$ 也不认它）。
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    first = lines[0].strip()
+    m = re.match(r"^([A-Za-z]+)\s+(\S+)\s+(HTTP/[\d.]+)?$", first)
+    if not m:
+        return None
+    method, path = m.group(1).upper(), m.group(2)
+    if not path.startswith(("/", "http://", "https://")):
+        path = "/" + path
+    hdrs: dict = {}
+    idx = 1
+    while idx < len(lines) and lines[idx].strip():
+        line = lines[idx]
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdrs[k.strip()] = v.strip()
+        idx += 1
+    body = "\n".join(lines[idx + 1:]).strip("\n") if idx < len(lines) else ""
+    if not re.match(r"^https?://", path):
+        base = re.sub(r"/+$", "", url)
+        path = base + path
+    return method, path, hdrs, body
 
 
 def scrub_env(extra: dict | None = None) -> dict:
@@ -243,7 +306,17 @@ def _mini_yaml_cves(text: str) -> list:
     return cves
 
 
-class ToolExecutor:
+class ToolExecutor(ToolExtras):
+    """工具执行器。
+
+    `ToolExtras`（toolext.py）是后加的一层**封装**：python / dir_scan /
+    nuclei_scan / cve_probe / port_scan / db_query / listen /
+    shell_session / jwt_probe / hash_crack 都在那边。分文件的理由是
+    关注点不同——这里管"怎么跑一条命令"，那边管"怎么把 ffuf 的三千行
+    输出变成八行人话"。混入而不是继承链：`self.shell` / `self._gate` /
+    `self.workdir` 对封装层全都可见，封装层只用 self.* 不用反向 import。
+    """
+
     def __init__(self, workdir: str, state_dir: str, on_report_flag=None,
                  shell_bin: str | None = None, scope=None, on_finding=None,
                  http_verify: bool = False):
@@ -483,7 +556,19 @@ class ToolExecutor:
     # ------------------------------------------------------------------- http
     def http(self, method: str = "GET", url: str = "", headers: dict | None = None,
              body: str = "", timeout: int = 20, follow_redirects: bool = True,
-             session: str = "") -> str:
+             session: str = "", files: dict | None = None,
+             json_body: dict | None = None, form: dict | None = None,
+             proxy: str = "", raw: str = "") -> str:
+        """一个 HTTP 请求。
+
+        `files` / `json_body` / `form` / `proxy` / `raw` 是后加的（专家
+        review P1）：上传绕过、XXE、API 题原来都得绕道 `shell curl`，
+        而弱模型拼 curl 的 `-F`/`-H`/引号最容易错——同一个意思两种写法、
+        错一种就白跑一趟。这里参数化，命令由本层拼。
+
+        优先级：`raw` > `files` > `json_body` > `form` > `body`。
+        同时给多个不算错，但后者会被忽略——所以返回值里说一声。
+        """
         if not url:
             return "(missing url)"
         if not re.match(r"^https?://", url):
@@ -496,9 +581,45 @@ class ToolExecutor:
         hdrs = {"User-Agent": "Mozilla/5.0 (compatible; qingqiuzi/0.2)"}
         if headers:
             hdrs.update({str(k): str(v) for k, v in headers.items()})
-        data = body.encode("utf-8") if body else None
-        if data is not None and "Content-Type" not in hdrs:
-            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        # 顺序 = 优先级（raw > files > json_body > form > body），与下面的
+        # elif 链一致——否则「只用第一个」的提示指的是最低优先级那个，
+        # 模型照着提示改参数会越改越错。
+        given = [n for n, v in (("raw", raw), ("files", files),
+                                ("json_body", json_body), ("form", form),
+                                ("body", body)) if v]
+        data = None
+        note = ""
+        if raw:
+            # raw：整条请求原样发出（方法/路径从首行解析）。XXE、奇怪的头、
+            #  smuggling 这类"要精确控制线上字节"的场合用它。
+            parsed = _parse_raw(raw, url)
+            if parsed is None:
+                return "http: `raw` needs at least a request line (e.g. `GET / HTTP/1.1`)."
+            method, path, raw_hdrs, raw_body = parsed
+            hdrs.update(raw_hdrs)
+            data = raw_body.encode("utf-8") if raw_body else None
+            # 首行的路径才是"原样发出"的那条：url 参数只是基准（拼相对
+            # 路径用）。不改这里，raw="POST /other" 会打到 url 的路径上。
+            if path and path != url:
+                url = path
+        elif files:
+            data, boundary = _encode_multipart(files)
+            hdrs["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        elif json_body is not None:
+            data = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif form:
+            data = urllib.parse.urlencode(
+                {str(k): str(v) for k, v in form.items()}).encode("utf-8")
+            hdrs.setdefault("Content-Type",
+                            "application/x-www-form-urlencoded")
+        elif body:
+            data = body.encode("utf-8")
+            if "Content-Type" not in hdrs:
+                hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        if len(given) > 1:
+            note = (f"\n[注意] 同时给了 {', '.join(given)} —— 只用第一个"
+                    f"（{given[0]}），其余忽略。")
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers_, newurl):
@@ -532,6 +653,11 @@ class ToolExecutor:
         else:
             ScopedRedirect.scope = self.scope
             handlers.append(ScopedRedirect())
+        # proxy：走一层代理（reducer 类题目常见"靶子只认内网源地址"，
+        # 或反过来要从一个跳板出去）。空串 = 不用代理，与原来完全一致。
+        if proxy:
+            handlers.insert(0, urllib.request.ProxyHandler(
+                {"http": proxy, "https": proxy}))
         opener = urllib.request.build_opener(*handlers)
         if not self.http_verify:
             ctx = ssl.create_default_context()
@@ -545,12 +671,12 @@ class ToolExecutor:
         t0 = time.time()
         try:
             with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(MAX_HTTP_BODY)
+                body_b = resp.read(MAX_HTTP_BODY)
                 status = resp.status
                 resp_headers = dict(resp.headers.items())
                 final_url = resp.geturl()
         except urllib.error.HTTPError as e:
-            raw = e.read(MAX_HTTP_BODY) if hasattr(e, "read") else b""
+            body_b = e.read(MAX_HTTP_BODY) if hasattr(e, "read") else b""
             status = e.code
             resp_headers = dict(e.headers.items()) if e.headers else {}
             final_url = url
@@ -558,10 +684,13 @@ class ToolExecutor:
             return f"HTTP error: {type(e).__name__}: {e}"
 
         elapsed = time.time() - t0
-        text = raw.decode("utf-8", errors="replace")
+        text = body_b.decode("utf-8", errors="replace")
         result = (f"status={status} time={elapsed:.2f}s url={final_url}\n"
                   f"--- headers ---\n{json.dumps(resp_headers, ensure_ascii=False)}\n"
-                  f"--- body ({len(raw)} bytes) ---\n{_truncate(text, 16000)}")
+                  f"--- body ({len(body_b)} bytes) ---\n"
+                  f"{_truncate(text, 16000)}")
+        if note:
+            result += note
         if redirect_stop:
             where = redirect_stop[0]
             self._gate(where, "http-redirect")

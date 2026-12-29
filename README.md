@@ -21,7 +21,7 @@
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——驱动本体零第三方依赖；`docker save | gzip` 后 855MB（限内 3GB），开机即解题
 - **镜像内自带工具链**——sshpass / gdb / strace / ffuf / exiftool / tshark / hashcat / proxychains4 / z3，以及 `/opt/agent/wordlists`（10k 口令 + dirb common/big/vulns 全套）
-- **423 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **475 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -131,7 +131,10 @@ src/
   agent.py        LLM + 工具循环（系统提示 / 预算 / 停转 nudge）
   pentest.py      内部渗透版入口——无平台契约，指着靶机打 + 出报告
   llm.py          OpenAI 兼容客户端（回退链 / 截断重试 / token 记账）
-  tools.py        工具执行器（http/shell/tcp/nmap/sqlmap 等 11 工具，session 隔离）
+  tools.py        工具执行器（http/shell/tcp 等基础工具，session 隔离）
+  toolext.py      封装层工具（python/dir_scan/nuclei_scan/port_scan/cve_probe/
+                  sqlmap_scan/db_query/listen/shell_session/jwt_probe/hash_crack，
+                  混入 ToolExecutor；不反向 import tools，免得成环）
   steps.py        步骤白话解：工具调用 -> 一句人话（确定性映射，零 token）
   plain.py        人话层：工具原始输出 -> 四档结论表（要紧/要处理/留意/没问题）
   findings.py     findings 模型：档位/类别/位置/证据/修复建议 + 去重 + 复核标记
@@ -141,7 +144,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            423 项
+tests/            475 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
@@ -202,7 +205,7 @@ python3 tools/run_report.py --state /work/.state --out /work/run_report.html
 `Solver._dispatch` 是所有工具调用的唯一收口，白话解在派发前算一次，四个去处
 同源：solver 日志（`[step N] …`）、`events.jsonl` 的 `step` 事件、报表页时间线
 （单独一个"步骤"chip，点它就能只筛步骤）、渗透版报告的"## 步骤流"小节。
-映射表分两层：11 个工具各一句兜底，shell 再认出 nmap / sqlmap / hydra / john /
+      映射表分两层：22 个工具各一句兜底，shell 再认出 nmap / sqlmap / hydra / john /
 gobuster / … 换成具体那句（`sudo`/`timeout` 等包装先剥掉，否则认不出真命令）。
 `tests/test_steps.py` 钉住工具清单与映射表一一对应——加工具忘了配白话解会被
 钉出来。
@@ -276,7 +279,7 @@ $ python3 src/pentest.py 'localhost:8080' -b 2 -s 4
    `<3min` 只够看一眼、`<10min` 够扫一轮、步数 `<10` 来不及试；步数为 0
    （配置默认值，不是人挑的）就不啰嗦。
 3. **范围与方法**——报告里多一节自述：打的是什么、委托了几项、预算多少、
-   能用的 11 个工具（清单来自注册表，不是硬写）、证据从哪来，以及
+   能用的工具（数量取自注册表，不是硬写）、证据从哪来，以及
 
    > 没打到的不算「没有」，算「没看」。
 

@@ -202,6 +202,255 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "python",
+            "description": ("Run a Python snippet on the attacking box with the range "
+                            "venv interpreter (/opt/venv/bin/python — pwntools, "
+                            "requests, z3, impacket, pycryptodome are installed). "
+                            "Returns stdout+stderr; tracebacks keep line numbers and "
+                            "the script is saved in the challenge workdir. Prefer this "
+                            "over write_file+shell for quick math, decoders and "
+                            "protocol scripting — no quoting traps."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "dir_scan",
+            "description": ("Enumerate directories and files under a URL (ffuf, with "
+                            "gobuster as fallback). The FUZZ placeholder is added "
+                            "automatically — pass the base URL. wordlist: common / "
+                            "big / small / vulns / paths (aliases of shipped "
+                            "dictionaries). Optional ext filter (e.g. \"php,txt\") and "
+                            "status filter. Returns a compact `path [status, size]` "
+                            "list; identical scans are cached."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "wordlist": {"type": "string"},
+                    "ext": {"type": "string"},
+                    "statuses": {"type": "string"},
+                    "threads": {"type": "integer"},
+                    "timeout": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "nuclei_scan",
+            "description": ("Scan a target with the bundled nuclei template library "
+                            "(offline, ~15k templates). Filter by severity "
+                            "(info/low/medium/high/critical), tags (comma list), or "
+                            "template ids. Returns parsed hits "
+                            "`[sev] id — name @matched-at`; repeats are cached."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "tags": {"type": "string"},
+                    "ids": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "port_scan",
+            "description": ("nmap scan of a host. ports=\"top\" scans the top-1000 "
+                            "with service version detection; or pass an explicit "
+                            "list/range (\"80,443,8000-8100\"). Returns "
+                            "`port proto service version` lines for open ports."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "ports": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                    "intensity": {"type": "integer"},
+                    "scripts": {"type": "boolean"},
+                },
+                "required": ["host"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cve_probe",
+            "description": ("Fire the payloads from the offline CVE database for "
+                            "real. Give the cve_match output (text=) or an explicit "
+                            "cve id, plus the target URL ({target} is substituted "
+                            "into method/path/headers/body). Returns status + body "
+                            "summary per payload — turns a matched CVE into a "
+                            "verified probe."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "cve": {"type": "string"},
+                    "target": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sqlmap_scan",
+            "description": ("Structured, non-interactive sqlmap. Pick `action`: "
+                            "dbs / tables / columns / dump / current-user / "
+                            "current-db / is-dba / banner / passwords / schema / "
+                            "users / smart. Provide url (+ data/cookie for "
+                            "POST/cookie targets), optional dbms to skip "
+                            "fingerprinting, level and risk 1-5. Results cached per "
+                            "target."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "data": {"type": "string"},
+                    "cookie": {"type": "string"},
+                    "dbms": {"type": "string"},
+                    "level": {"type": "integer"},
+                    "risk": {"type": "integer"},
+                    "technique": {"type": "string"},
+                    "action": {"type": "string"},
+                    "extra": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "db_query",
+            "description": ("One-shot database query once you have credentials: "
+                            "engine sqlite (local .db file) / mysql / psql / redis. "
+                            "Runs the SQL and returns the rows — no quote-nesting "
+                            "hell in the shell."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "engine": {"type": "string"},
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "user": {"type": "string"},
+                    "password": {"type": "string"},
+                    "database": {"type": "string"},
+                    "sql": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["sql"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "listen",
+            "description": ("Reverse-shell listener: binds a TCP port, waits for "
+                            "the target to connect, and returns what the client "
+                            "sent (as text). The listener survives across calls on "
+                            "the same port — call again to read more; `send=` "
+                            "replies to the connected client."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "port": {"type": "integer"},
+                    "timeout": {"type": "integer"},
+                    "save_to": {"type": "string"},
+                    "send": {"type": "string"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "shell_session",
+            "description": ("A persistent bash session: exported variables, cwd and "
+                            "state survive between calls (unlike `shell`, which "
+                            "spawns a fresh process each time). Use it when a chain "
+                            "of commands must share state. show_env=true dumps the "
+                            "environment; kill=true ends the session."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                    "show_env": {"type": "boolean"},
+                    "kill": {"type": "boolean"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "jwt_probe",
+            "description": ("Decode a JWT (header + payload via base64url, alg=none "
+                            "detection) and brute-force the HS256 signing secret "
+                            "against a wordlist. Returns the decoded claims and the "
+                            "cracked secret when found."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string"},
+                    "secret": {"type": "string"},
+                    "wordlist": {"type": "string"},
+                },
+                "required": ["token"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hash_crack",
+            "description": ("Identify a hash's format (MD5/SHA1/SHA256/NTLM/"
+                            "bcrypt/...) and crack it against a wordlist "
+                            "(hashcat for raw digests, john for crypt-style "
+                            "hashes). Returns the plaintext when cracked, "
+                            "otherwise the candidate format list."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "digest": {"type": "string"},
+                    "wordlist": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["digest"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "report_flag",
             "description": ("Submit a CANDIDATE flag for the current challenge. The platform judges it; "
                             "you get the verdict back (correct/awarded, or wrong/duplicate). "
@@ -1086,6 +1335,85 @@ class Solver:
         if name == "cve_match":
             return ex.cve_match(str(args.get("text", "")),
                                 int(args.get("limit") or 5))
+        if name == "python":
+            return ex.python(str(args.get("code", "")),
+                             timeout=int(args.get("timeout") or 60),
+                             session=s)
+        if name == "dir_scan":
+            return ex.dir_scan(str(args.get("url", "")),
+                               wordlist=str(args.get("wordlist") or "common"),
+                               ext=str(args.get("ext") or ""),
+                               timeout=int(args.get("timeout") or 90),
+                               threads=int(args.get("threads") or 40),
+                               statuses=str(args.get("statuses") or ""),
+                               limit=int(args.get("limit") or 60),
+                               session=s)
+        if name == "nuclei_scan":
+            return ex.nuclei_scan(str(args.get("target", "")),
+                                  severity=str(args.get("severity") or ""),
+                                  tags=str(args.get("tags") or ""),
+                                  ids=str(args.get("ids") or ""),
+                                  timeout=int(args.get("timeout") or 80),
+                                  limit=int(args.get("limit") or 40),
+                                  session=s)
+        if name == "port_scan":
+            return ex.port_scan(str(args.get("host", "")),
+                                ports=str(args.get("ports") or "top"),
+                                timeout=int(args.get("timeout") or 120),
+                                session=s,
+                                intensity=int(args.get("intensity") or 6),
+                                scripts=bool(args.get("scripts")))
+        if name == "cve_probe":
+            return ex.cve_probe(text=str(args.get("text", "")),
+                                cve=str(args.get("cve", "")),
+                                target=str(args.get("target", "")),
+                                limit=int(args.get("limit") or 3),
+                                timeout=int(args.get("timeout") or 20),
+                                session=s)
+        if name == "sqlmap_scan":
+            return ex.sqlmap_scan(str(args.get("url", "")),
+                                  data=str(args.get("data") or ""),
+                                  cookie=str(args.get("cookie") or ""),
+                                  dbms=str(args.get("dbms") or ""),
+                                  level=int(args.get("level") or 1),
+                                  risk=int(args.get("risk") or 1),
+                                  technique=str(args.get("technique") or ""),
+                                  action=str(args.get("action") or "dbs"),
+                                  timeout=int(args.get("timeout") or 180),
+                                  session=s,
+                                  extra=str(args.get("extra") or ""))
+        if name == "db_query":
+            return ex.db_query(engine=str(args.get("engine") or "sqlite"),
+                               host=str(args.get("host") or ""),
+                               port=int(args.get("port") or 0),
+                               user=str(args.get("user") or ""),
+                               password=str(args.get("password") or ""),
+                               database=str(args.get("database") or ""),
+                               sql=str(args.get("sql", "")),
+                               timeout=int(args.get("timeout") or 30),
+                               session=s)
+        if name == "listen":
+            return ex.listen(port=int(args.get("port") or 4444),
+                             timeout=int(args.get("timeout") or 60),
+                             save_to=str(args.get("save_to") or ""),
+                             send=str(args.get("send") or ""),
+                             session=s)
+        if name == "shell_session":
+            return ex.shell_session(command=str(args.get("command") or ""),
+                                    timeout=int(args.get("timeout") or 120),
+                                    session=s,
+                                    kill=bool(args.get("kill")),
+                                    show_env=bool(args.get("show_env")))
+        if name == "jwt_probe":
+            return ex.jwt_probe(str(args.get("token", "")),
+                                secret=str(args.get("secret") or ""),
+                                wordlist=str(args.get("wordlist") or "top10k"))
+        if name == "hash_crack":
+            return ex.hash_crack(str(args.get("digest", "")),
+                                 wordlist=str(args.get("wordlist") or "top10k"),
+                                 mode=str(args.get("mode") or ""),
+                                 timeout=int(args.get("timeout") or 60),
+                                 session=s)
         if name == "report_flag":
             flag = str(args.get("flag", "")).strip()
             if not flag:

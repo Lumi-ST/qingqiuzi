@@ -7,7 +7,7 @@ flag{…}`。看得懂命令的人不需要解释，翻报表的人需要。这�
 这类套话（那正是提示里禁掉的东西）。
 
 两层：
-  * 工具级兜底：11 个工具各一句"这一步在干什么"；
+  * 工具级兜底：每个工具各一句"这一步在干什么"；
   * 命令级细化：shell 里认出 nmap / sqlmap / hydra / … 就换成具体那句，
     认不出才退回工具级 + 带上命令首词。
 
@@ -15,7 +15,7 @@ flag{…}`。看得懂命令的人不需要解释，翻报表的人需要。这�
 """
 from __future__ import annotations
 
-# 与 src/agent.py 的 TOOLS 一一对应（11 个）。tests/test_steps.py 断言两边
+# 与 src/agent.py 的 TOOLS 一一对应（22 个）。tests/test_steps.py 断言两边
 # 名字集合一致——加工具却忘了配白话解，会被那条测试钉出来。
 TOOL_PLAIN = {
     "shell":        "敲一条命令",
@@ -28,6 +28,17 @@ TOOL_PLAIN = {
     "kb_lookup":    "查内置知识库里的打法",
     "crypto_probe": "拿密文试解密配方",
     "cve_match":    "拿组件指纹去比对 CVE 情报库",
+    "python":       "跑一小段 Python（靶场 venv，pwntools/z3 都在）",
+    "dir_scan":     "暴目录和文件路径",
+    "nuclei_scan":  "拿模板扫已知漏洞",
+    "port_scan":    "扫一遍目标：开了哪些端口、跑什么服务",
+    "cve_probe":    "把 CVE 情报库给的打法真发一遍",
+    "sqlmap_scan":  "对着参数试 SQL 注入",
+    "db_query":     "连数据库直接查",
+    "listen":       "蹲一个反向 shell 回来",
+    "shell_session": "在同一个 shell 里接着上一步干（环境变量不丢）",
+    "jwt_probe":    "拆 JWT 看里面写了什么、签名能不能省",
+    "hash_crack":   "破口令哈希",
     "report_flag":  "把挖到的东西交上去，看平台怎么判",
 }
 
@@ -122,6 +133,50 @@ def _detail(name: str, args: dict) -> str:
     if name == "cve_match":
         text = str(args.get("text", "")).strip()
         return f"指纹 {_clip(text, 50)}" if text else ""
+    if name == "dir_scan":
+        url = str(args.get("url", "")).strip()
+        return _clip(url, 70) if url else ""
+    if name == "nuclei_scan":
+        tgt = str(args.get("target", "")).strip()
+        return _clip(tgt, 70) if tgt else ""
+    if name == "port_scan":
+        host = str(args.get("host", "")).strip()
+        if not host:
+            return ""
+        ports = str(args.get("ports") or "top").strip()
+        return f"{host}（{ports}）" if ports and ports != "top" else host
+    if name == "cve_probe":
+        cve = str(args.get("cve", "")).strip()
+        if cve:
+            return cve
+        text = str(args.get("text", "")).strip()
+        return f"指纹 {_clip(text, 50)}" if text else ""
+    if name == "sqlmap_scan":
+        url = str(args.get("url", "")).strip()
+        act = str(args.get("action") or "dbs").strip()
+        if not url:
+            return ""
+        return f"{_clip(url, 50)}（{act}）"
+    if name == "db_query":
+        sql = " ".join(str(args.get("sql", "")).split())
+        eng = str(args.get("engine") or "sqlite").strip()
+        if not sql:
+            return ""
+        return f"{eng}：{_clip(sql, 60)}"
+    if name == "listen":
+        port = args.get("port")
+        return f"端口 {port}" if port else ""
+    if name == "shell_session":
+        cmd = " ".join(str(args.get("command", "")).split())
+        if bool(args.get("show_env")):
+            return "看环境"
+        return _clip(cmd, 60) if cmd else ""
+    if name == "jwt_probe":
+        tok = str(args.get("token", "")).strip()
+        return _clip(tok, 50) if tok else ""
+    if name == "hash_crack":
+        dig = str(args.get("digest", "")).strip()
+        return _clip(dig, 50) if dig else ""
     if name == "report_flag":
         flag = str(args.get("flag", "")).strip()
         if not flag:

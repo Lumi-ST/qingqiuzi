@@ -758,3 +758,63 @@ sshpass/gdb/ffuf/exiftool/tshark/hashcat/proxychains4/telnet 全部就位，
 ② 基线写成 `dict(self.step_plain)`——`Solver.__init__` 刚把实例属性设成 `{}`，
 读到的是那个空壳，**整张类表丢失**，得读 `type(self).STEP_PLAIN`。
 这两条正是「先写测试再验真」的价值：不是补壳，是真咬出了东西。
+## 第六轮：十个封装工具全上 + 探针验真
+
+用户拍板「**全部都弄上去，对于提分有帮助**」——把 P0/P1/P2 那批 LLM 工具
+一次落完。新增 11 个一等工具（`python` / `dir_scan` / `nuclei_scan` /
+`port_scan` / `cve_probe` / `sqlmap_scan` / `db_query` / `listen` /
+`shell_session` / `jwt_probe` / `hash_crack`），加上 `http` 的
+files/json/form/proxy/raw 五个参数与 crypto 管线的 rot47/vigenère/aes
+扩展，工具面从 11 个到 **22 个**。
+
+### 为什么封装层单独一个文件（toolext.py）
+
+`ToolExtras` 混入 `ToolExecutor`，**不反向 import tools**——否则
+tools ↔ toolext 成环。代价是 `MAX_OUTPUT` / `_scrub_env_local` /
+`_pat_hit` 三处刻意复制的等价实现，tests 钉住两边一致（漂移即 FAIL）。
+`ToolExecutor(ToolExtras)` 的 MRO 本身也有测试钉住：接线断了，
+11 个新工具全体消失，这种断法不会报错、只会静默。
+
+封装层的卖点不是"能不能跑"，是**免引号地狱**：模型手拼
+`ffuf -u '…/FUZZ' -w …` 的引号、`mysql -h … -e '…'` 的单引号嵌套、
+sqlmap 的交互提示，都是弱模型最容易写错、一错就白跑一趟的地方。
+argv 形状交进来，命令由本层拼。
+
+### 探针验真：五处"想当然"被真机打脸
+
+镜像里的 CLI 逐个真跑过（`docs/tool-reference.md` 有完整 cheat sheet），
+对照之下改了五处——全是**跑起来了但解析出空的**那一类：
+
+| 工具 | 想当然 | 验真 |
+|---|---|---|
+| ffuf 1.1.0 | `-of csv -o -` 出 CSV | `-of csv` 只在配 `-o 文件` 时生效；且列是 `FUZZ,url,…,status_code,content_length`，不是 `path,status,size` |
+| gobuster 3.5 | `-s "200,301"` 就行 | `-s` 与默认 `-b 404` 冲突直接报错，必须 `-b ""` |
+| nuclei 3.11.1 | `-json` + 自动发现模板 | 没有 `-json`（是 `-j`）；自动发现指向空的 `/root/nuclei-templates` 会 [FTL]；总时限是 `-mt 60s`；`-duc` 不关就白烧 ~32s 查更新 |
+| nmap 7.93 | `-oG` 出 `22/tcp open ssh` | grepable 是 `22/open/tcp//ssh//OpenSSH 7.4/`——旧解析器一条都匹配不上 |
+| john 1.9.0 | 万能爆破 | 是 **CLASSIC** 不是 jumbo：没有 raw MD5/SHA。裸哈希走 hashcat（PoCL CPU 可跑、免 --force），crypt 形状才走 john |
+
+sqlmap 1.7.2 的 `--smart` / `--batch` / `--risk` 上限 3 也逐条验过；
+`--crack` / `--identify-waf` 在这个 Debian 构建里不存在，没列进 acts。
+
+### 测试又咬出的真 bug（写测试的过程本身就是审查）
+
+- `_neg` 从 `bytearray(b)` 起步再 append——Vigenère 的回放密钥变成
+  `key + neg(key)`，回放永远不成立（`back: False` 的唯一原因）。
+- `_parse_nmap_grepable` 按普通模式写正则，对 grepable 全空。
+- `shell_session` 的哨兵判据两处不一致：`_read_until` 找
+  `marker+__END__` 字面量、printf 出来的却是 `marker+rc+__END__`——
+  命令成功了也报 timed out。本机没 bash 所以 smoke 一直看不见，
+  服务器有，测试补上。
+- `http` 的「只用第一个」提示取 `given[0]`，而 `given` 按低优先级在
+  前——body+form 同时给时提示指错人。
+- `raw` 首行的路径解析出来就被丢掉（`Request(url,…)` 用原 url），
+  与 docstring「方法/路径从首行解析」矛盾；顺带 CRLF 首行会让
+  请求行正则整个 miss。
+- `_crack_engine` 用 `if mode:` 判模式号——**0（MD5）是假值**，
+  MD5 分派直接落空。
+- `_vigenere` 回放、ffuf 真 CSV 表头、nmap grepable 形状、引擎分派
+  各补了测试；52 条新测试每条都对着"退回旧写法必须 FAIL"写的。
+
+**测试 423 → 475**（Windows 端 350s 全绿；服务器端待跑）。
+`guard.method_section` 的「共 N 个工具」顺手做成从 `steps.TOOL_PLAIN`
+取数——写死数字的旧版每次加工具都要记得改，忘一次报告就说谎。

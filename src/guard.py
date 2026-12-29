@@ -202,9 +202,19 @@ def method_section(target: Target, goals: str, budget_min: float,
             budget_txt = "配置默认值"
         lines.append(f"- **预算**：{budget_txt}"
                      + (f" / 步数上限 {int(steps)}" if steps else ""))
+        # 工具数从 steps.TOOL_PLAIN 的键集合取——它是与 TOOL_SCHEMAS 钉在
+        # 一起的注册表。写死数字的旧版每次加工具都要记得改这里，忘一次
+        # 报告就说谎（11 -> 22 那轮就差点漏）。
+        tool_note = ""
+        try:
+            from steps import TOOL_PLAIN
+            tool_note = f"，共 {len(TOOL_PLAIN)} 个工具"
+        except Exception:                                       # noqa: BLE001
+            pass
         lines.append("- **手段**：预侦察（多地址探测 + 协议回退 + `curl -k`）"
                      "→ shell / http / tcp / 文件读写列 / 知识库查册 / "
-                     "密文试解 / CVE 比对，共 11 个工具")
+                     "密文试解 / CVE 比对 / 目录·端口·模板扫描 / "
+                     "注入·监听·解码爆破" + tool_note)
         lines.append("- **证据来源**：三账本（ASSETS / FACTS / TRIED）"
                      "+ 步骤流水 + 预侦察摘要。上面的每条人话结论都只从这三处"
                      "推出来——**没打到的不算「没有」，算「没看」**。")
