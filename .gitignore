@@ -9,7 +9,7 @@ __pycache__/
 .env*
 !.env.example
 server-creds*
-# local scratch (mirror/commit/build helpers — never part of the repo)
+# local scratch (mirror/commit/build/smoke helpers — never part of the repo)
 .cmsg*.txt
 .chain.sh
 .diffcheck.sh
@@ -18,10 +18,20 @@ server-creds*
 .ship*.sh
 .msgfix.sed
 .greplog.sh
+.gitlog.sh
 .dbg*.py
 .chk.py
-.build.sh
 .cnt.sh
+.fix*.py
 .ghq*.sh
-.gitlog.sh
+.hash.sh
+.probe.sh
+.rbp.sh
+.rep.sh
+.rxchk.py
+.slash.sh
+.smoke*.sh
+.smoke*.txt
+.denul.py
+.build*.sh
 run_local.sh

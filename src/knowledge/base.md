@@ -40,6 +40,7 @@
   `kb_lookup("ssti")`)；`kb_lookup("")` 看目录；命中的小文件直接全文返回。
 
 ## 工具礼仪
+- **闭卷评测**：靶场无外网。不要尝试 `pip install`、在线下载或外部 API；优先用镜像已装工具、`kb_lookup` 与 python3 标准库；缺工具就换思路（如没有 r2 用 objdump）。
 - 命令超时: 缩范围(端口段/字典)、加 --min-rate/-t 提速、或 background:true 再 bg_tail。
 - 大输出先 `| head -c 20000` 或重定向再 grep，别撑爆上下文。
 - exploit 脚本优先 python3(pwntools/requests)，存工作目录再执行。

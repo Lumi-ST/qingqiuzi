@@ -108,5 +108,180 @@ class EvidenceTable(unittest.TestCase):
         self.assertEqual(plain.evidence_table([]), [])
 
 
+class TriedIsNotAFinding(unittest.TestCase):
+    """三账本里的 TRIED 是"试过什么"，不是"发现了什么"。
+
+    外部 review 实测：证据里整份三账本被全文正则扫过，于是
+    `admin/admin -> fail` 报出"默认口令能进"、`GET /.git/HEAD -> 404`
+    报出"代码仓库能被直接下到"——两条客户一查就倒的误报。
+    """
+
+    LEDGER = ("## ASSETS\n- 10.0.0.5:80 nginx\n"
+              "## FACTS\n- [observed] 有登录页\n"
+              "## TRIED\n"
+              "- GET /.git/HEAD -> 404\n"
+              "- admin/admin -> fail\n"
+              "- sqlmap /login -> 403 wall\n")
+
+    def _whats(self, text):
+        return [n.what for n in plain.review(text)]
+
+    def test_tried_section_is_not_scanned(self):
+        only_tried = ("## TRIED\n- admin/admin -> fail\n"
+                      "- GET /.env -> 404\n- mysql 3306 -> refused\n")
+        self.assertEqual(self._whats(only_tried), [],
+                         "纯试错记录不该报出任何发现")
+
+    def test_dead_lines_are_dropped_everywhere(self):
+        """失败行在哪个段都剔——包括模型写在 ASSETS 里的试错。"""
+        text = ("## ASSETS\n- hydra admin -> fail\n"
+                "- /server-status 开着\n")
+        whats = self._whats(text)
+        self.assertTrue(any("调试" in w for w in whats),
+                        "活着的观测行还得报得出来")
+
+    def test_observed_lines_survive(self):
+        notes = plain.review(self.LEDGER)
+        self.assertTrue(any("登录页" in n.what for n in notes))
+        self.assertFalse(any("默认/常见账号密码" in n.what for n in notes),
+                         "TRIED 里的 admin/admin -> fail 不是发现")
+        self.assertFalse(any("代码仓库" in n.what for n in notes),
+                         "TRIED 里的 .git/HEAD -> 404 不是发现")
+
+    def test_observed_text_keeps_sections_and_drops_dead_lines(self):
+        out = plain.observed_text(self.LEDGER)
+        self.assertIn("## ASSETS", out)
+        self.assertIn("10.0.0.5:80", out)
+        self.assertNotIn("admin/admin", out)
+        self.assertNotIn("sqlmap", out)
+
+    def test_never_raises_on_garbage(self):
+        self.assertIsInstance(plain.observed_text(None), str)
+        self.assertIsInstance(plain.observed_text(42), str)
+
+
+class PortAndStatusContext(unittest.TestCase):
+    """裸数字不是端口、不是状态码。"""
+
+    def test_bare_numbers_do_not_fire(self):
+        text = ("Content-Length: 23\nDate: Mon, 21 Aug 2023 09:04:05\n"
+                "took 500ms\ncode=401 attempts\nsize=3306\n")
+        whats = [n.what for n in plain.review(text)]
+        self.assertNotIn("Telnet 开着", whats)
+        self.assertNotIn("FTP 开着", whats)
+        self.assertNotIn("数据库的端口（3306）对外开着", whats)
+        self.assertNotIn("程序报了错，而且错误信息印在页面上", whats)
+
+    def test_port_shapes_do_fire(self):
+        for text, want in (("3306/tcp open mysql", "数据库"),
+                           ("open port 23 telnet", "Telnet"),
+                           ("10.0.0.5:445 open", "文件共享"),
+                           ("端口 6379 对外开放", "数据/缓存")):
+            hit = [n.what for n in plain.review(text) if want in n.what]
+            self.assertTrue(hit, f"{text!r} 该报出含「{want}」的那条")
+
+    def test_status_shapes_do_fire(self):
+        texts = ("HTTP/1.1 \" 500 Internal Server Error",
+                 "status=401 Unauthorized",
+                 "403 Forbidden")
+        for t in texts:
+            self.assertTrue(plain.review(t), f"{t!r} 一条都没报")
+
+
+class CookieAndHttps(unittest.TestCase):
+    def test_set_cookie_without_httponly_fires(self):
+        hit = [n for n in plain.review("Set-Cookie: session=abc123; Path=/")
+               if "HttpOnly" in n.what]
+        self.assertEqual(len(hit), 1, "缺 HttpOnly 的 Set-Cookie 该被报出来")
+
+    def test_set_cookie_with_httponly_is_quiet(self):
+        text = "Set-Cookie: session=abc123; Path=/; HttpOnly; Secure"
+        self.assertFalse([n for n in plain.review(text) if "HttpOnly" in n.what])
+
+    def test_plain_word_cookie_does_not_fire(self):
+        """旧规则要求值里出现单词 cookie，于是有无 HttpOnly 都不命中。"""
+        self.assertFalse([n for n in plain.review("a cookie jar is nice")
+                          if "HttpOnly" in n.what])
+
+    def test_http_only_when_no_https(self):
+        self.assertTrue(any("没看到 HTTPS" in n.what
+                            for n in plain.review("open port 80 / http")))
+
+    def test_negated_https_mention_still_counts_as_missing(self):
+        """「没看到 HTTPS」里也有 HTTPS 这个词——否定要先剔掉。"""
+        self.assertTrue(any("没看到 HTTPS" in n.what
+                            for n in plain.review("80 端口开着，没看到 HTTPS")))
+        self.assertFalse(any("没看到 HTTPS" in n.what
+                             for n in plain.review("https on 443")))
+
+
+class TargetIsNotAPivot(unittest.TestCase):
+    """靶机自己的地址不是"新出现的跳板线索"。"""
+
+    def test_own_address_is_excluded(self):
+        notes = plain.review("target 10.0.0.5:8080 up; Server: nginx",
+                             exclude=["10.0.0.5:8080"])
+        whats = [n.what for n in notes]
+        self.assertNotIn("证据里出现了内网地址", whats)
+        self.assertNotIn("出现了 地址:端口 形式的目标", whats)
+
+    def test_new_address_still_fires(self):
+        notes = plain.review("10.0.0.5:8080 up; internal 10.0.0.9:3306 open",
+                             exclude=["10.0.0.5:8080"])
+        whats = [n.what for n in notes]
+        self.assertIn("证据里出现了内网地址", whats)
+        self.assertIn("出现了 地址:端口 形式的目标", whats)
+
+    def test_without_exclude_it_would_fire(self):
+        notes = plain.review("target 10.0.0.5:8080 up")
+        self.assertIn("出现了 地址:端口 形式的目标", [n.what for n in notes])
+
+
+class DefaultCredentialWording(unittest.TestCase):
+    def test_descriptive_text_does_not_fire(self):
+        self.assertNotIn("用默认/常见账号密码就能进",
+                         [n.what for n in plain.review("admin password policy")])
+
+    def test_credential_pair_fires(self):
+        for text in ("login admin:admin ok", "creds admin/admin",
+                     "default password for user admin"):
+            self.assertIn("用默认/常见账号密码就能进",
+                          [n.what for n in plain.review(text)], text)
+
+    def test_no_stray_english_in_user_facing_text(self):
+        """用户可见文案里不许夹英文单词（"sometimes" 真漏过一回）。
+
+        协议名与产品名（HTTPS/SFTP/SSH）是行话本体，留着；这里抓的是
+        **句子里混进来的英文虚词**——那才是"翻译翻一半"的痕迹。
+        """
+        for pat, lvl, what, matters, todo in plain.RULES:
+            for field in (what, matters, todo):
+                words = re.findall(r"[A-Za-z]{4,}", field)
+                allowed = {"index", "listing", "directory", "self", "signed",
+                           "sftp", "ssh", "encrypt", "let", "public",
+                           "selfsigned", "internal", "server", "error",
+                           "traceback", "stack", "trace", "syntax", "cookie",
+                           "httponly", "secure", "https", "mysql", "postgres",
+                           "mssql", "mongo", "elasticsearch", "redis",
+                           "memcached", "smb", "samba", "rdp", "vnc",
+                           "telnet", "ftp", "snmp", "rsync", "nfs", "login",
+                           "required", "forbidden", "default", "credentials",
+                           "password", "flag", "token", "api", "key"}
+                stray = [w for w in words if w.lower() not in allowed]
+                self.assertEqual(stray, [], f"用户可见文案夹了英文：{stray}")
+
+
+class VerdictWording(unittest.TestCase):
+    def test_all_ok_does_not_say_zero(self):
+        notes = [plain.Note("ok", "网页走 HTTPS（443）", "中间是加密的", "保持")]
+        v = plain.verdict(notes)
+        self.assertNotIn("0 条", v)
+        self.assertTrue(v)
+
+    def test_info_count_is_stated(self):
+        notes = [plain.Note("info", "FTP 开着", "老协议", "确认是否还需要")]
+        self.assertIn("1 条留意项", plain.verdict(notes))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

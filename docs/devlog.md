@@ -441,6 +441,54 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
   `lambda code, flag: …` 一行没改，旧形状 `texts` 继续可用。
 - 301 tests OK（两端）；两镜像各 1.91GB / tar 435MB。
 
+### 已完成（第三轮专家 review——14 条逐条验真后全修）
+
+> 逐条问"是不是真 bug"：3 条数据流真 bug、6 条人话层规则 bug、
+> 3 条赛台残味、2 条文档与草稿。**全部验真，全部修完**。
+
+- **`## TRIED` 被当漏洞**（最伤的一条）。三账本的 TRIED 段记的是"试过没成"，
+  人话层照扫就报出「默认口令能进」（`admin/admin -> fail`）和「代码仓库能被
+  下到」（`GET /.git/HEAD -> 404`）。修法是 `plain.observed_text()`：剔整段
+  TRIED + 剔带失败标记的行，`review()` 只吃过滤后的文本。**试错不是发现**——
+  这条一旦漏进报告，读者就不信整份报告了。
+- **`rep.get("pre_recon")` 永远为空**。`Solver.solve()` 的返回里根本没有这个键
+  （它是入参不是产物），所以"侦察摘要"一节从来没出现过；旧测试手工往 rep 里
+  塞该键，把 bug 盖住了。现在 `run()` 补 `rep["pre_recon"] = self._last_recon`，
+  且 `_last_recon` 只在非空时覆盖——`--chat` 第二轮传空串不再抹掉第一轮的侦察。
+- **同容器换目标串数据**。`code` 固定 `"pentest"`，于是 `recon_*` 缓存与
+  `notes_pentest.md` 在两个靶之间共用。新增 `pentest.code_for_target()`
+  （剥协议与路径、留 host+port、非法字符换 `-`、推不出回落 `pentest`）
+  + CLI `--code` + `PENTEST_CODE` + `run_local_pentest.sh` 透传。
+- **人话层规则 bug 六条**，其中三条是"永不触发"型：
+  - `Set-Cookie` 缺 HttpOnly：旧正则要求值里再出现 "cookie" 才触发 → 改成按行判。
+  - 「只看到 HTTP」的全文前瞻：`_https_seen()` 先剔否定式提及，否则
+    「没看到 HTTPS」把自己噎住——https 明明在场也说缺。
+  - 中文词边界：`\b登录页` 匹配不到「有登录页」（`\b` 在中文里不成立）→
+    规则里的中文一律不写 `\b`。**这条是补测试时顺手钉出来的老 bug**。
+  - 裸数字误报：`\b23\b` 命中 `Content-Length: 23`、`\b443\b` 命中耗时毫秒 →
+    端口与状态码各配一组"形状"（`23/tcp` / `:23` / `port 23`；`HTTP/1.1 403` /
+    `status=403`），只认带上下文的。
+  - 目标自身地址被当跳板线索 → `review(text, exclude=…)`，
+    `PentestSession.plain_notes()` 自动传本轮 target。
+  - `admin.{0,12}password` 过宽（"admin password policy" 就触发）→ 收紧成
+    凭据成对形状。
+- **赛台残味收干净**：agent.py 把运行时文案抽成常量
+  （`NUDGE_REFUSAL/QUIET/STAGNATION/CHAIN` + `_fmt_last_call`），开三个钩子
+  `Solver._reframe()`（恒等）/ `Solver.tool_schemas()` / `Solver._fmt_challenge()`；
+  `PentestSolver` 覆写 `RUNTIME_FRAMING`（6 条）+ `TOOL_REFRAMING`，
+  「Flags in this 题」换成「Findings so far」。哨兵测试逐键钉住每条仍是真子串。
+- **默认 goals 加路由词**（web/内网/提权）：默认"体检"原先只命中
+  base+flaghunt+cve，等于内网页与提权面从没被路由到。
+- **`--chat` 预算改成整场共享**：原先每轮各拿满预算，5 轮能打出 5 倍时长；
+  现在按 `total_sec - elapsed` 分，剩不到 1min 给 1min，每轮打一行
+  「第 N 轮：整场预算只剩 Xm」。
+- **`_compile_rules()` 容错**：一条正则写坏只跳过并 log warning，不把整层拖垮
+  ——人话层是报告的第一节，不该因为一条规则炸掉整份报告。
+- 删掉 5 个本地过期构建草稿（canonical 是 tracked 的 `scripts/build-*.sh`），
+  `.gitignore` 补 `.build*.sh` / `.cmsg*.txt` / `.smoke*` 等草稿点文件。
+- 331 tests OK；README 同步（测试计数、`--code`/`PENTEST_CODE`、
+  「三条容易误报的线」小节、`--chat` 预算、三处措辞钩子表）。
+
 ### 待办（v0.2+）
 
 - [ ] retester 独立复核（冠军系统：提交后第二双眼睛验 flag）

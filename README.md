@@ -14,13 +14,13 @@
 - **三账本记忆**——ASSETS / FACTS / TRIED，解出题经验归档跨题注入
 - **预算与调度**——首轮快扫全部题、高分题优先排队、无新线索早停、已落旗题预算加倍
 - **步骤白话流**——每一步配一句人话（确定性映射，零 token、每步必有）：运行日志 / `events.jsonl` / 报表页时间线 / 渗透报告四处同源
-- **人话层**——把工具原始输出压成「要紧 / 要处理 / 留意 / 没问题」四档结论表，附「所以呢 / 下一步做什么」；零参数开场，不给靶机也照样能问
+- **人话层**——把工具原始输出压成「要紧 / 要处理 / 留意 / 没问题」四档结论表，附「所以呢 / 下一步做什么」；只扫**观测到的**、不扫试错记录；零参数开场，不给靶机也照样能问
 - **防呆层**——地址写坏当场修、`localhost` 陷阱当场说破、预算换算成「够不够打深」、报告自述「范围与方法」：没打到的算「没看」，不算「没有」
 - **授权范围闸门**——出网的每一跳都过闸：http 的重定向逐跳查、shell 里认出的主机与 CIDR、tcp 连的地址，圈外就挡下并说清理由；报告记「出圈 N 次」
 - **findings 模型**——一条发现带档位 / 类别 / 位置 / 凭什么 / 怎么修，按（位置, 类别, 载荷）去重，模型判的档位与证据独立看差得多时自动标「复核」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
-- **301 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **331 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -67,10 +67,16 @@ bash scripts/build-tencent.sh    # -> tencent.tar.gz   腾讯平台版
 内部版复用同一批件——`ToolExecutor` 的全部工具、`LLMClient` 的回退链与
 无工具降级、`load_knowledge` 的维度选册、`Driver._auto_recon` 的增强侦察、
 `Solver` 的工具循环 / 看门狗 / 反鬼打墙 / 三账本纪律。`report_flag` 在内部版
-里就是"记一条发现"，没有平台裁决。换掉的只有"谁在评分"的措辞
-（`PentestSolver.FRAMING` 子串替换；`tests/test_pentest.py` 有一条哨兵用例
-逐键断言 FRAMING 仍是 agent.py 里的真实子串，措辞漂移即报警，不会静默退回
-赛台口吻）。
+里就是"记一条发现"，没有平台裁决。换掉的只有"谁在评分"的措辞，三处各自替换：
+
+| 钩子 | 换掉什么 |
+|---|---|
+| `PentestSolver.RUNTIME_FRAMING` | 运行时文案：range→engagement、platform scores→"findings 就是分数"、driver 重排队→"接着打"、chain challenges→"串起来的靶" |
+| `PentestSolver.TOOL_REFRAMING` | 工具描述里 `report_flag` 的「平台会判」→「这里没有平台」 |
+| `PentestSolver._fmt_challenge` / `_reframe` | 题面措辞与「Flags in this 题 : 0」→「Findings so far : N」 |
+
+`tests/test_pentest.py` 有哨兵用例逐键断言 `RUNTIME_FRAMING` 的每一条仍是
+agent.py 里的真实子串——措辞漂移即报警，不会静默退回赛台口吻。
 
 ```bash
 # 构建渗透版（与平台版共用同一 Dockerfile）
@@ -81,14 +87,23 @@ docker build -f docker/Dockerfile \
 # 打一枪出报告
 docker run --rm -e AGENT_API_KEY -e AGENT_MODELS \
     -e PENTEST_TARGET=https://10.0.0.5/ -e PENTEST_GOALS="拿 flag" \
+    -e PENTEST_CODE=acme -e PENTEST_SCOPE="acme.test, 10.0.0.0/24" \
     qingqiuzi-pentest:latest
 
 # 本地运行器（等价 scripts/run_local.sh，只是不需要平台 env）
 ./scripts/run_local_pentest.sh https://10.0.0.5/ "拿 flag, 找内网跳板"
 
-# 直接跑 CLI；--chat 跑完进 REPL 接着打（账本跨轮累积）
+# 直接跑 CLI；--chat 跑完进 REPL 接着打（账本跨轮累积，预算是整场共享的）
 python3 src/pentest.py -t 10.0.0.5:1337 -g "协议题" --chat
+
+# 多个靶共用一台机器时，用 --code 分开各自的缓存与三账本
+python3 src/pentest.py -t https://a.test/ --code a
+python3 src/pentest.py -t https://b.test/ --code b
 ```
+
+同容器打第二个靶时，默认 code 由靶地址推（`a.test` / `b.test:8443`），所以
+`recon_*` 缓存与 `notes_*.md` 三账本不会互相串数据——`--code` /
+`PENTEST_CODE` 只是给它起个人认的名字，推不出来才回落到 `pentest`。
 
 ## 配置
 
@@ -102,6 +117,7 @@ python3 src/pentest.py -t 10.0.0.5:1337 -g "协议题" --chat
 | `AGENT_COCKPIT_ROUTES` | 驾驶舱路线数 | 2 |
 | `AGENT_ESCALATE_MODEL` | recovery/路线一升级模型 | 落回链 |
 | `AGENT_SCOPE` / `PENTEST_SCOPE` | 授权范围（逗号分隔：域名 / `*.d` / CIDR / `host:port`） | 平台版不限；渗透版由靶机地址推 |
+| `PENTEST_CODE` / `--code` | 渗透版的账本代号（缓存与三账本文件名） | 由靶地址推 |
 
 全量清单见 `.env.example` 与 `src/config.py`。
 
@@ -124,7 +140,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            301 项
+tests/            331 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
@@ -189,7 +205,33 @@ gobuster / … 换成具体那句（`sudo`/`timeout` 等包装先剥掉，否则
 ```
 
 规则表可以只增不改——加一条规则不动任何调用点。`review()` 永不抛：
-匹配不到就返回空表，绝不在报告里炸。
+匹配不到就返回空表，绝不在报告里炸。单条正则写坏也只是跳过并 log 一条
+warning，不把整层拖垮。
+
+#### 三条容易误报的线，钉住
+
+误报比漏报更伤读者——「没这条洞」被说成「有洞」，人就懒得再看下一份报告。
+
+1. **试错不是发现**。三账本的 `## TRIED` 段记的是"试过了、没成"：
+   `admin/admin -> fail`、`GET /.git/HEAD -> 404`。规则若照扫，就会报出
+   「默认口令能进」「代码仓库能被下到」。`plain.observed_text()` 先把整段
+   `TRIED`（标题带 TRIED 就剔到下一个同级标题）剔掉，再剔带失败标记的行
+   （fail / denied / rejected / refused / closed / timeout / 404 / not found /
+   no route / unreachable / connection reset / n-a / 失败），`review()` 只吃
+   过滤后的文本。
+2. **数字要带上下文**。裸 `\b23\b` 会命中 `Content-Length: 23`，`\b443\b` 会命中
+   耗时毫秒，`\b403\b` 会命中日期里的年份。现在端口只认端口形状（`23/tcp`、
+   `:23`、`port 23`、`open 23`、`端口 23`），状态码只认状态形状（`HTTP/1.1 403`、
+   `status=403`、`403 Forbidden`）。
+3. **目标自己不是跳板**。`review(text, exclude=…)` 剔掉目标自身的字面量：
+   `10.0.0.5` 出现在自己的输出里不算「发现了新主机」。渗透版走
+   `PentestSession.plain_notes()`，自动把本轮 target 传进去。
+
+另有两处措辞层面的钉子：`Set-Cookie` 缺 `HttpOnly` 改成按行判（旧写法要求
+值里再出现 "cookie" 才触发，等于永不触发），以及「只看到 HTTP」要先剔掉
+否定式提及——否则「没看到 HTTPS」把自己噎住，https 明明在场也说缺。
+中文里的词边界不算数（`\b登录页` 匹配不到「有登录页」），规则里的中文一律
+不写 `\b`。
 
 **防呆层**（`src/guard.py`）：普通人最容易犯的三个错，现在都会当场说破。
 
