@@ -37,3 +37,9 @@ server-creds*
 run_local.sh
 .aptchk*.sh
 .cvedbchk.py
+# 本地演示（假平台 + 剧本 LLM 出报表页）——scratch，不入库
+.demo*.py
+.demo*.sh
+.demo-out/
+.srv*.sh
+.rep*.sh
