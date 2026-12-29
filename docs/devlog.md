@@ -565,6 +565,17 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
   八条里每一条的判据与回退开关；`.env.example` 补四个新旋钮说明；
   README 同步计数（159 条 CVE / 379 项测试）。
 
+### 本轮出包实测
+
+镜像从 1.91GB 涨到 **3.72GB**（P1-2 的 gcc/gdb/JRE/tshark/hashcat 拖的），
+`docker save | gzip` 后 **855MB**，仍在 3GB 限内、留了一倍余量。两镜像
+（`qingqiuzi-pentest` / `qingqiuzi`）md5 双端对账一致。镜像内冒烟全绿：
+sshpass/gdb/ffuf/exiftool/tshark/hashcat/proxychains4/telnet 全部就位，
+`/opt/agent/wordlists` 32 个字典（`passwords_top10k.txt` 10001 行、
+`dirb_common.txt` 4614 行、`dirb_vuln_tomcat.txt` 等 vulns 全套），
+`import z3` OK（5.5.0），cve_db 解析出 **159** 条，三个新旋钮默认值
+（`http_verify=False` / `zero_retry_min=10` / `deep_steps_cap=150`）读得到。
+
 ### 待办（v0.2+）
 
 - [ ] retester 独立复核（冠军系统：提交后第二双眼睛验 flag）

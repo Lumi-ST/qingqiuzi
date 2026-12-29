@@ -19,7 +19,8 @@
 - **授权范围闸门**——出网的每一跳都过闸：http 的重定向逐跳查、shell 里认出的主机与 CIDR、tcp 连的地址，圈外就挡下并说清理由；报告记「出圈 N 次」
 - **findings 模型**——一条发现带档位 / 类别 / 位置 / 凭什么 / 怎么修，按（位置, 类别, 载荷）去重，模型判的档位与证据独立看差得多时自动标「复核」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
-- **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
+- **纯 Python 标准库**——驱动本体零第三方依赖；`docker save | gzip` 后 855MB（限内 3GB），开机即解题
+- **镜像内自带工具链**——sshpass / gdb / strace / ffuf / exiftool / tshark / hashcat / proxychains4 / z3，以及 `/opt/agent/wordlists`（10k 口令 + dirb common/big/vulns 全套）
 - **379 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
