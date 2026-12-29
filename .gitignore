@@ -35,3 +35,5 @@ server-creds*
 .denul.py
 .build*.sh
 run_local.sh
+.aptchk*.sh
+.cvedbchk.py

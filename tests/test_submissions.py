@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import socket
@@ -706,7 +707,10 @@ class TestReconTrio(unittest.TestCase):
         drv.executor = stub
         try:
             out1 = drv._auto_recon(["plain-host:8080"], "cX")
-            path = os.path.join(work, "recon_cX.md")
+            # 四轮 review P1-3②：缓存键带地址摘要（recon_<code>_<hash>.md）
+            paths = sorted(glob.glob(os.path.join(work, "recon_cX*.md")))
+            self.assertEqual(len(paths), 1, paths)
+            path = paths[0]
             self.assertTrue(os.path.isfile(path))            # 落盘
             # newline="" 与驱动一致：复用要字节保真（\r\n 不被归一成 \n）
             with open(path, encoding="utf-8", newline="") as fh:
@@ -719,6 +723,77 @@ class TestReconTrio(unittest.TestCase):
         finally:
             self._clean()
 
+    def test_cache_key_follows_the_range(self):
+        """四轮 review P1-3②：换了靶场地址就不许复用旧地图。
+
+        原来缓存只按 code 键：pass2 平台重新分配了容器（新 IP），_auto_recon
+        直接返回上一台的侦察结论——等于拿旧靶场的地图打新靶场。
+        """
+        drv, work = self._driver()
+        stub = _ReconStub(work)
+        drv.executor = stub
+        try:
+            drv._auto_recon(["old-host:8080"], "cY")
+            n = len(stub.shell_calls)
+            # 同一地址：命中缓存，一条 shell 都不发
+            drv._auto_recon(["old-host:8080"], "cY")
+            self.assertEqual(len(stub.shell_calls), n)
+            # 换地址：必须重探，且落第二份缓存
+            out = drv._auto_recon(["new-host:8080"], "cY")
+            self.assertGreater(len(stub.shell_calls), n)
+            self.assertIn("new-host:8080", out)
+            self.assertEqual(len(sorted(glob.glob(
+                os.path.join(work, "recon_cY*.md")))), 2)
+        finally:
+            self._clean()
+
+    def test_targets_reach_cve_match_for_target_placeholder(self):
+        """四轮 review P1-3①：地址必须进 facts，否则 cve_match 抽不到
+        http(s):// 根，payload 里的 {target} 永远不替换。"""
+        drv, work = self._driver()
+        stub = _ReconStub(work)
+        drv.executor = stub
+        try:
+            out = drv._auto_recon(["http://demo-host:8080"], "cZ")
+            self.assertTrue(stub.cve_calls)
+            fed = stub.cve_calls[0]
+            self.assertIn("http://demo-host:8080", fed)
+            # 真 _target_of 能从喂进去的文本里抽出根
+            self.assertEqual(ToolExecutor._target_of(fed),
+                             "http://demo-host:8080")
+            # 人看的那份也带上目标清单
+            self.assertIn("## Targets", out)
+        finally:
+            self._clean()
+
+    def test_uncommon_port_goes_straight_to_banner(self):
+        """四轮 review P1-3③：非常规端口的裸地址先走 tcp banner，
+        不再 http+https 各 curl -m 8 白等 ~16s。"""
+        drv, work = self._driver()
+        stub = _ReconStub(work)
+        drv.executor = stub
+        try:
+            out = drv._auto_recon(["proto-host:31337"], "cW")
+            self.assertEqual(stub.tcp_calls, [("proto-host", 31337)])
+            # HTTP 头探针一条都不该发（31337 不在 80/443/8080/8443 白名单）
+            self.assertEqual([c for c in stub.shell_calls if "-D -" in c], [])
+            self.assertIn("NOT HTTP", out)
+        finally:
+            self._clean()
+
+    def test_conventional_bare_port_still_tries_http_then_https(self):
+        """80/443/8080/8443 这些「大概率是 web」的端口保留原 scheme 回退。"""
+        drv, work = self._driver()
+        stub = _ReconStub(work, https_only=("tlsonly-host",))
+        drv.executor = stub
+        try:
+            drv._auto_recon(["tlsonly-host:8443"], "cV")
+            self.assertTrue(any("http://tlsonly-host:8443" in c
+                                and "-D -" in c for c in stub.shell_calls))
+            self.assertTrue(any("https://tlsonly-host:8443" in c
+                                and "-D -" in c for c in stub.shell_calls))
+        finally:
+            self._clean()
 
 if __name__ == "__main__":
     unittest.main()

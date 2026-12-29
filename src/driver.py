@@ -17,6 +17,7 @@ Robustness requirements from the platform docs are implemented here:
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -157,22 +158,72 @@ _VAULT_LINE_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{8,})")
 
 
-def _flag_case_variants(flag: str) -> list:
-    """移植·大小写回退：提交判错后自动尝试的 flag 形态。
+_FLAG_PREFIX_RE = re.compile(r"^([A-Za-z0-9_]{1,20})\s*\{")
 
-    顺序即优先级：①前缀大小写翻转（flag{↔FLAG{}，他们实盘失败提交的主要
-    形态）②整体 swapcase。去重、去自身，最多 2 个——答错零成本，但别喷成
-    hail-mary 第二春。"""
+
+def _flag_norm_variants(flag: str, prefixes=()) -> list:
+    """提交判错后自动尝试的 flag 形态（四轮 review P2-3 扩版）。
+
+    顺序即优先级，全部零成本（答错不扣分）：
+      ①归一化：去首尾空白 / 去包裹引号 / 去尾部标点——模型从工具输出里
+        抄 flag 时最常带上的就是这三样（`"flag{abc}"`、`flag{abc}。`）。
+      ②URL-decode：从 URL / JSON 里抄来的 flag 常是 %7B %7D 形态。
+      ③前缀大小写翻转：flag{↔FLAG{}（他们实盘失败提交的主要形态）。
+        prefixes 非空时按**已收旗的前缀**也翻一遍——同一平台的旗前缀
+        通常一致，学到的前缀比硬编码的 "flag" 更准。
+      ④整体 swapcase。
+    去重、去自身，最多 6 个——零成本，但别喷成 hail-mary 第二春。
+    """
+    s = (flag or "").strip()
     out: list = []
-    head = flag[:5].lower()
-    if head.startswith("flag{"):
-        alt = ("FLAG{" if flag.startswith("flag{") else "flag{") + flag[5:]
-        if alt != flag:
-            out.append(alt)
-    swapped = flag.swapcase()
-    if swapped != flag and swapped not in out:
-        out.append(swapped)
+
+    def _add(v: str) -> None:
+        v = (v or "").strip()
+        if v and v != s and v not in out and len(out) < 6:
+            out.append(v)
+
+    # ① 归一化
+    n = s
+    if len(n) >= 2 and n[0] == n[-1] and n[0] in "\"'`":
+        n = n[1:-1].strip()
+    n = n.rstrip(".,;:!)])>》」』”’。、")
+    if " " in n or "\t" in n:
+        n2 = re.sub(r"\s+", " ", n).strip()
+        _add(n2)
+        n = n2
+    _add(n)
+    # ② URL-decode
+    if "%" in n:
+        try:
+            import urllib.parse
+            _add(urllib.parse.unquote(n))
+        except (ValueError, AttributeError):
+            pass
+    # ③ 前缀大小写翻转（含学到的前缀）
+    cands = ["flag"]
+    m = _FLAG_PREFIX_RE.match(n)
+    if m:
+        cands.append(m.group(1))
+    for p in prefixes or ():
+        pm = _FLAG_PREFIX_RE.match(str(p))
+        if pm:
+            cands.append(pm.group(1))
+    for p in dict.fromkeys(c for c in cands if c):
+        if n.lower().startswith(p.lower() + "{"):
+            tail = n[len(p) + 1:]
+            for alt in (p.upper(), p.lower()):
+                cand = alt + "{" + tail
+                if cand != n:
+                    _add(cand)
+            break
+    # ④ swapcase
+    _add(n.swapcase())
     return out
+
+
+def _flag_case_variants(flag: str, prefixes=()) -> list:
+    """旧名保留（测试与外部调用点）：等价于 _flag_norm_variants。"""
+    return _flag_norm_variants(flag, prefixes)
 
 
 class Driver:
@@ -182,7 +233,8 @@ class Driver:
         self.llm = llm or LLMClient(cfg.api_base, cfg.api_key, cfg.models,
                                     timeout=cfg.llm_timeout)
         self.executor = ToolExecutor(cfg.workdir, cfg.state_dir,
-                                     on_report_flag=self._report_flag)
+                                     on_report_flag=self._report_flag,
+                                     http_verify=cfg.http_verify)
         self.start_ts = time.time()
         self.deadline_ts = self.start_ts + cfg.total_minutes * 60
         self.results: dict = {}
@@ -219,6 +271,12 @@ class Driver:
         # 大小写变体已试记录（code, variant）：移植——提交判错
         # 自动回退 flag{↔FLAG{} 形态，每形态每旗只试一次，防止回环
         self._variant_tried: set = set()
+        # 专家 review（四轮）#3：按 code 记「平台已裁决收下」的旗。
+        # solver 被 watchdog 击杀（timeout）或崩溃时 result_box 里没有
+        # report，outcome["flags"] 会是空的——可平台那边已经计分，于是
+        # results / _has_landed_flags / partial 优先 / 零旗上限四条判据
+        # 全看不见这批旗。_report_flag 是唯一收口，在这儿记账就够。
+        self._live_flags: dict = {}
         # 天胡扫射计数（hail-mary 自动提交次数，进 summary 供判读）
         self._auto_submits = 0
         # --- 并行 worker 共享状态（全部经 _lock 保护）---
@@ -378,12 +436,20 @@ class Driver:
                     if flag not in self._accepted_flags:
                         self._accepted_flags.append(flag)
                         del self._accepted_flags[:-12]
+                    # 四轮 #3：按 code 记账，超时/崩溃分支也读得到
+                    self._live_flags.setdefault(code, [])
+                    if flag not in self._live_flags[code]:
+                        self._live_flags[code].append(flag)
                 return verdict
             # 移植·大小写回退：他们实盘"失败提交多为大小写变体"
             # （flag{↔FLAG{}），且答错零成本——判错就自动换形态再交，
             # 每 (code, variant) 只试一次防回环。run 75495 的喷子失败里
             # 若藏着几发"形状对了大小写错"的，这里就捞回来了。
-            for vf in _flag_case_variants(flag):
+            # 四轮 review P2-3：把已收旗的前缀也交进去——同平台旗前缀通常
+            # 一致，学到的前缀比硬编码 "flag" 准。
+            with self._lock:
+                _pref = list(self._accepted_flags)
+            for vf in _flag_norm_variants(flag, _pref):
                 if (code, vf) in self._variant_tried:
                     continue
                 self._variant_tried.add((code, vf))
@@ -403,6 +469,9 @@ class Driver:
                         if vf not in self._accepted_flags:
                             self._accepted_flags.append(vf)
                             del self._accepted_flags[:-12]
+                        self._live_flags.setdefault(code, [])
+                        if vf not in self._live_flags[code]:
+                            self._live_flags[code].append(vf)
                     return {"correct": True, "awarded": res2.awarded,
                             "cumulative_score": res2.cumulative_score,
                             "progress": f"{res2.correct_flag_count}/{res2.total_flag_count}",
@@ -410,6 +479,11 @@ class Driver:
             return verdict
         except DuplicateSubmit:
             self.log_event("flag_duplicate", code=code)
+            with self._lock:
+                # 已计过分的旗同样进账（上一趟收的、这趟重交）
+                self._live_flags.setdefault(code, [])
+                if flag not in self._live_flags[code]:
+                    self._live_flags[code].append(flag)
             return {"correct": False, "duplicate": True,
                     "note": "already counted; do not resubmit this exact flag"}
         except InvalidState as e:
@@ -506,7 +580,8 @@ class Driver:
 
     def _per_challenge_budget(self, remaining_count: int,
                               first_pass: bool = False,
-                              partial: bool = False) -> float:
+                              partial: bool = False,
+                              zero_retry: bool = False) -> float:
         """单题预算（秒）。
 
         run 81271 复盘：
@@ -514,6 +589,11 @@ class Driver:
             50 题 × 20min 下限 ÷ 3 并发要 5.5h 才扫一遍，没时间回头；
           * 后续轮次用 per_challenge_min/max，已落旗（partial）的题下限
             再乘 partial_budget_mult（默认 1.5）——离收齐最近的题优先吃预算。
+
+        四轮 review P2-1：零旗重打轮（zero_retry）单独一档。零旗题还按
+        per_challenge_min（20min）算下限，扫尾趟 37 题 × 20min ÷ 3 并发
+        ≈ 247min，而趟次只剩 35min——一半题连开都开不起来。改用
+        zero_retry_min（默认 10min）起步，把趟次预算压进真实剩余时间。
         """
         left = self.time_left()
         if remaining_count <= 0 or left <= 0:
@@ -524,6 +604,10 @@ class Driver:
             cap = self.cfg.per_challenge_max * 60
             lo = min(self.cfg.first_pass_min * 60, cap)
             hi = min(self.cfg.first_pass_max * 60, cap)
+        elif zero_retry:
+            cap = self.cfg.per_challenge_max * 60
+            lo = min(self.cfg.zero_retry_min * 60, cap)
+            hi = cap
         else:
             lo = self.cfg.per_challenge_min * 60
             hi = self.cfg.per_challenge_max * 60
@@ -546,6 +630,72 @@ class Driver:
             return self.cfg.max_attempts_per_challenge
         return min(self.cfg.max_attempts_per_challenge,
                    self.cfg.max_attempts_zero)
+
+    def _steps_cap_for(self, budget: float, first_pass: bool = False) -> int:
+        """单题步数上限（四轮 review P2-1）。
+
+        max_steps_per_challenge（默认 90）是「首轮快扫」的口径；深挖趟单题
+        能拿到 40~90min，90 步会在 ~20min 就断——有预算没步数等于白留。
+        按每步 ~30s 折算，夹在 max_steps_per_challenge ~ deep_steps_cap
+        （默认 150）。首轮不放大：快扫趟的价值在「多碰几题」不在「一题打深」。
+        """
+        base = self.cfg.max_steps_per_challenge
+        if first_pass:
+            return base
+        return int(max(base,
+                       min(self.cfg.deep_steps_cap,
+                           max(base, int(budget // 30)))))
+
+    def _range_broken(self, code: str, status: str, probe_note: str) -> bool:
+        """靶场是不是真的坏了（四轮 review P0-1）。
+
+        判据（任一命中即「坏了」，才值得 close→start 换一台）：
+          * 本次 solve 是 watchdog 超时杀掉的（容器大概率被打挂/卡死）；
+          * 上一次探活探针明确失败（PROBE FAILED）；
+          * 平台侧对账显示容器已经不在 running。
+        三条都不命中 = 容器还活着、探针也通，只是没打出来——那就原地
+        接着打，别把立足点（shell / 会话 / 已试凭据 / cwd 里的文件）清掉。
+        """
+        if status == "timeout":
+            return True
+        if probe_note and "PROBE FAILED" in probe_note:
+            return True
+        try:
+            fresh = {c.unique_code: c for c in self.client.list_challenges()}
+        except Exception:  # noqa: BLE001 —— 对账不了就保守当「坏了」
+            return True
+        rec = fresh.get(code)
+        if rec is None:
+            return True
+        st = getattr(rec, "container_status", "")
+        return st != "running"
+
+    @staticmethod
+    @staticmethod
+    def _outcome_is_thinner(outcome: dict, prev: dict) -> bool:
+        """新一轮是不是比已记录的那轮「更薄」（四轮 review P0-3 补）。
+
+        扫尾会重解已收过旗的题（is_completed 是平台字段、滞后于本轮收旗），
+        而重解那轮因 ch.correct_flag_count 已刷新、solver 第 0 步就判集齐、
+        直接跳过 recovery——它的 outcome 只剩 _live_flags 补回来的旗，
+        驾驶舱契约（routes）与真实步数全丢。原来的守卫只比旗数，
+        _live_flags 一上就把两边旗数拉平、守卫失效（四轮 cockpit 测试实证）。
+        判据：旗数不增、且证据（routes / steps）也不更多 -> 认旧的那轮。
+        """
+        if not prev or prev.get("status") != "solved":
+            return False
+        nf = len(outcome.get("flags") or [])
+        pf = len(prev.get("flags") or [])
+        if nf > pf:
+            return False
+        if len(outcome.get("routes") or []) > len(prev.get("routes") or []):
+            return False
+        ns = outcome.get("steps") or 0
+        ps = prev.get("steps") or 0
+        if ns > ps:
+            return False
+        # 旗数与证据都不更多：只有「新一轮一步没跑、旧一轮真跑了」才算薄
+        return ns == 0 and ps > 0
 
     @staticmethod
     def _partial_note(accepted: list, remaining: int) -> str:
@@ -597,13 +747,29 @@ class Driver:
         全部 try/except 包裹：任何一步失败都不拖垮 solve。"""
         if not addrs:
             return ""
+        # 四轮 review P1-3②：缓存只按 code 键——pass2 换了新容器/新地址
+        # 会复用上一台的侦察结论，等于拿旧靶场的地图打新靶场。键里带地址
+        # 摘要：地址没变就照旧命中，变了就重探。
+        _akey = hashlib.md5("\n".join(sorted(addrs)).encode("utf-8")) \
+            .hexdigest()[:8]
         if code:
-            cache = os.path.join(self.executor.workdir, f"recon_{code}.md")
+            cache = os.path.join(self.executor.workdir,
+                                 f"recon_{code}_{_akey}.md")
             try:
                 with open(cache, encoding="utf-8", newline="") as fh:
                     cached = fh.read()
                 if cached.strip():
                     return cached
+            except OSError:
+                pass
+            # 迁移：旧版无摘要的 recon_<code>.md——正文里出现当前地址之一
+            # 才认领，否则是上一台靶场的旧地图。
+            legacy = os.path.join(self.executor.workdir, f"recon_{code}.md")
+            try:
+                with open(legacy, encoding="utf-8", newline="") as fh:
+                    old = fh.read()
+                if old.strip() and any(a in old for a in addrs):
+                    return old
             except OSError:
                 pass
 
@@ -626,6 +792,11 @@ class Driver:
         parts: list[str] = []
         facts: list[str] = []            # 喂 cve_match 的原始事实
         seen_hosts: list[str] = []
+        # 四轮 review P1-3①：facts 原来只有 headers/body，没有 URL——
+        # cve_match._target_of() 抽不到 http(s):// 根，payload 里的
+        # {target} 占位一直不替换，模型拿到的是字面量 {target}。
+        # 这里把地址摘要一起塞进 parts 头部，并在下面喂进 facts。
+        target_line = "## Targets\n" + "\n".join("- " + a for a in addrs)
         for addr in addrs:
             if "://" in addr:
                 scheme, rest = addr.split("://", 1)
@@ -637,12 +808,21 @@ class Driver:
                 host, port = hostport.rsplit(":", 1)
             if host not in seen_hosts:
                 seen_hosts.append(host)
-            # 候选 scheme：显式优先；裸地址先 http，无 HTTP 应答回退 https
-            schemes = [scheme] if scheme else ["http", "https"]
+            # 候选 scheme：显式优先；裸地址先 http，无 HTTP 应答回退 https。
+            # 四轮 review P1-3③：非常规端口的裸地址（协议题常给 9000/31337）
+            # 先走 tcp banner——原来 http+https 各 curl -m 8 要白等 ~16s，
+            # 而 banner 探针只要 5s 还顺手把协议答案抓了。
+            if scheme:
+                schemes = [scheme]
+            elif port and port not in ("80", "443", "8080", "8443"):
+                schemes = []
+            else:
+                schemes = ["http", "https"]
             headers, is_http, used = "", False, (scheme or "http")
             for s in schemes:
                 base0 = f"{s}://{host}" + (f":{port}" if port else "")
-                h = _run(f"curl -sSk -m 8 -D - -o /dev/null {base0}/", 12)
+                h = _run(f"curl -sSk -m {8 if not port else 4} "
+                         f"-D - -o /dev/null {base0}/", 12)
                 if h.lstrip().startswith("HTTP/"):
                     headers, is_http, used = h, True, s
                     break
@@ -695,6 +875,9 @@ class Driver:
                 if grab:
                     note += "Banner: " + _clip(grab, 400)
                 parts.append(note + tag)
+        # 目标摘要进 parts（模型看）+ 进 facts（cve_match 的 {target} 用）
+        parts.insert(0, target_line)
+        facts.insert(0, target_line)
         # 自动喂 cve_match：侦察事实直达指纹层（零 LLM 成本）
         if facts:
             try:
@@ -703,6 +886,24 @@ class Driver:
                         and "unavailable" not in hit):
                     parts.append("## CVE fingerprint matches (auto-fed)\n"
                                  + _clip(hit, 900))
+                    # 四轮 review P1-4：命中指纹就顺手把匹配到的 nuclei 模板
+                    # 跑一遍（60s 封顶）。模板库一直躺在镜像里等人想起来调，
+                    # 而 recon 已经知道该调哪几个了——这一步零 LLM 成本。
+                    tpls = [m.group(1) for m in re.finditer(r"nuclei:\s*(\S+)",
+                                                             hit)]
+                    tpls = [t for t in dict.fromkeys(tpls)
+                            if os.path.isfile(t)][:4]
+                    if tpls and addrs and shutil.which("nuclei"):
+                        tgt = addrs[0]
+                        base = tgt if "://" in tgt else f"http://{tgt}"
+                        cmd = ("timeout 60 nuclei -u " + base
+                               + " -silent -nc -nl -timeout 5"
+                               + "".join(" -t " + t for t in tpls))
+                        scan = _run(cmd, 75)
+                        if scan:
+                            parts.append(
+                                f"## nuclei scan (auto-run on {len(tpls)} "
+                                f"matched templates)\n" + _clip(scan, 700))
             except Exception:  # noqa: BLE001
                 pass
         # nmap：每个唯一主机扫一次 top-50
@@ -718,7 +919,7 @@ class Driver:
         if code and text:
             try:
                 with open(os.path.join(self.executor.workdir,
-                                       f"recon_{code}.md"), "w",
+                                       f"recon_{code}_{_akey}.md"), "w",
                           encoding="utf-8", newline="") as fh:
                     fh.write(text)
             except OSError:
@@ -794,9 +995,13 @@ class Driver:
         # 且已落旗的 partial 题下限乘 partial_budget_mult。
         first_pass = (self._pass_n == 0)
         partial_in = self._has_landed_flags(code)
+        # 四轮 review P2-1：扫尾趟里的零旗题走零旗重打档（短下限），
+        # 别再用 20min 下限把趟次预算撑爆。
+        zero_retry = (not first_pass) and (not partial_in)
         budget = self._per_challenge_budget(max(1, remaining_count),
                                             first_pass=first_pass,
-                                            partial=partial_in)
+                                            partial=partial_in,
+                                            zero_retry=zero_retry)
         deadline = time.time() + budget
         # 专家 review #2：给 recovery/驾驶舱预留一片预算——主 solver 若把
         # deadline 吃满，deadline - now <= 0 会让 recover_budget=0、整个
@@ -804,6 +1009,7 @@ class Driver:
         # solve_deadline，recovery 用满 deadline。
         recover_reserve = min(240.0, max(45.0, budget * 0.2))
         solve_deadline = deadline - recover_reserve
+        steps_cap = self._steps_cap_for(budget, first_pass)
         outcome = {"code": code, "flags": [], "status": "unknown",
                    "attempts": 0}
 
@@ -970,7 +1176,7 @@ class Driver:
             try:
                 result_box["report"] = solver.solve(
                     ch, addrs, knowledge, solve_deadline,
-                    self.cfg.max_steps_per_challenge, probe_note=probe_note,
+                    steps_cap, probe_note=probe_note,
                     pre_recon=recon)
             except Exception:  # noqa: BLE001
                 result_box["error"] = traceback.format_exc()[-2000:]
@@ -979,6 +1185,13 @@ class Driver:
                                          name=f"solve-{code}")
         solver_thread.start()
         solver_thread.join(timeout=max(1.0, deadline + SOLVER_GRACE_S - time.time()))
+
+        def _live(code_: str) -> list:
+            """平台已裁决收下的旗（跨 watchdog 击杀 / 崩溃存活）。"""
+            with self._lock:
+                return list(self._live_flags.get(code_) or [])
+
+        stalled_early = False
         if solver_thread.is_alive():
             abandon.set()
             try:
@@ -988,13 +1201,23 @@ class Driver:
             self.log_event("solver_timeout_abandon", code=code,
                            budget_s=round(budget))
             outcome["status"] = "timeout"
+            # 四轮 #3：超时分支同样读活旗——平台已经计分，
+            # 不读就等于把已收的旗从 results 里抹掉。
+            outcome["flags"] = _live(code)
         elif "error" in result_box:
             outcome["status"] = "solver_crash"
             self.log_event("solver_crash", code=code,
                            traceback=result_box["error"])
+            outcome["flags"] = _live(code)
         else:
             report = result_box.get("report") or {}
-            outcome["flags"] = report.get("flags_accepted", [])
+            stalled_early = bool(report.get("stopped_early"))
+            # 本轮 solve 收到的旗 ∪ 之前几趟已收的旗：results 是整题覆盖写，
+            # 只写本轮会让扫尾轮把首轮的旗抹掉。
+            with self._lock:
+                merged0 = list(dict.fromkeys(
+                    (report.get("flags_accepted") or []) + _live(code)))
+            outcome["flags"] = merged0
             outcome["steps"] = report.get("steps")
             with self._lock:
                 self._auto_submits += int(report.get("auto_submits") or 0)
@@ -1038,38 +1261,66 @@ class Driver:
         # 收尾时间要留给 close 在飞容器 + 落盘，而不是再开一轮攻击。
         if (outcome["status"] != "solved" and recover_budget > 0
                 and self.time_left() > 120 and not self._stop):
-            try:
-                self._close_with_retry(code)
-                time.sleep(3)
-                res = None
-                for i in range(3):
+            if (stalled_early and not outcome["flags"]
+                    and self.cfg.skip_recovery_on_stall):
+                # 四轮 review P0-1：早停 + 零旗 = 模型自己承认没线索，不等于
+                # 靶场坏了。这时把剩余 deadline（最多 10min）喂给驾驶舱是纯
+                # 浪费——留给趟次预算里的其他题。
+                self.log_event("recovery_skipped_on_stall", code=code,
+                               reason="stopped_early with zero flags")
+            else:
+                # 四轮 review P0-1：靶场没坏就别清空立足点。原来只要
+                # status != solved 就 close -> start，shell / 会话 / 已试凭据 /
+                # cwd 里落下的文件全没了——刚拿到 shell 还没 dump 的题最亏。
+                # 先判「靶场是不是真坏了」，坏了才换一台，没坏就原地接着打。
+                addrs2, probe_note2 = addrs, probe_note
+                if self._range_broken(code, outcome["status"], probe_note):
                     try:
-                        res = self.client.start_challenge(code)
-                        break
-                    except (ResourceUnavailable, TransportError) as e:
-                        self.log_event("restart_start_retry", code=code,
-                                       attempt=i + 1, error=str(e))
-                        time.sleep(min(20.0, 5.0 * (i + 1)))
-                if res is None:
-                    self.log_event("restart_failed", code=code,
-                                   error="start after restart kept failing")
+                        self._close_with_retry(code)
+                        time.sleep(3)
+                        res = None
+                        for i in range(3):
+                            try:
+                                res = self.client.start_challenge(code)
+                                break
+                            except (ResourceUnavailable, TransportError) as e:
+                                self.log_event("restart_start_retry", code=code,
+                                               attempt=i + 1, error=str(e))
+                                time.sleep(min(20.0, 5.0 * (i + 1)))
+                        if res is None:
+                            self.log_event("restart_failed", code=code,
+                                           error="start after restart kept failing")
+                            addrs2 = None
+                        else:
+                            addrs2 = self._wait_ready(
+                                code, list(res.container_addr or []))
+                            if addrs2:
+                                self.log_event("range_restarted", code=code,
+                                               addrs=addrs2)
+                                # 重启后靶场地址可能已变：重探一次并注入结论
+                                try:
+                                    pa = addrs2[0]
+                                    pu = pa if "://" in pa else f"http://{pa}"
+                                    p = self.executor.http("GET", pu, timeout=10)
+                                    h = ((p or "").splitlines()[0]
+                                         if p else "(empty)")
+                                    probe_note2 = f"{pa} -> {h[:80]} (after restart)"
+                                except Exception as e:  # noqa: BLE001
+                                    probe_note2 = (
+                                        f"{addrs2[0]} -> PROBE FAILED: "
+                                        f"{str(e)[:80]} (after restart)")
+                            else:
+                                self.log_event("restart_failed", code=code,
+                                               error="container never became ready")
+                    except BenchError as e:
+                        self.log_event("restart_failed", code=code, error=str(e))
+                        addrs2 = None
                 else:
-                    addrs2 = self._wait_ready(code, list(res.container_addr or []))
-                    if addrs2:
-                        self.log_event("range_restarted", code=code, addrs=addrs2)
-                        # 重启后靶场地址可能已变：重探一次并注入结论
-                        probe_note2 = probe_note
-                        try:
-                            pa = addrs2[0]
-                            pu = pa if "://" in pa else f"http://{pa}"
-                            p = self.executor.http("GET", pu, timeout=10)
-                            h = (p or "").splitlines()[0] if p else "(empty)"
-                            probe_note2 = f"{pa} -> {h[:80]} (after restart)"
-                        except Exception as e:  # noqa: BLE001
-                            probe_note2 = (f"{addrs2[0]} -> PROBE FAILED: "
-                                           f"{str(e)[:80]} (after restart)")
-                        # recovery = auditor 第二生命：驾驶舱并行委派（≥2 路线）
-                        # 或旧版单发升级模型——AGENT_COCKPIT_ROUTES 选路
+                    self.log_event("range_kept", code=code,
+                                   status=outcome["status"])
+                if addrs2:
+                    # recovery = auditor 第二生命：驾驶舱并行委派（≥2 路线）
+                    # 或旧版单发升级模型——AGENT_COCKPIT_ROUTES 选路
                         routes_n = max(0, min(3, self.cfg.cockpit_routes))
                         if routes_n >= 2:
                             self._cockpit_fanout(ch, code, addrs2, knowledge,
@@ -1091,7 +1342,7 @@ class Driver:
                             deadline2 = time.time() + recover_budget
                             try:
                                 report2 = solver2.solve(ch, addrs2, knowledge, deadline2,
-                                                        max(20, self.cfg.max_steps_per_challenge // 2),
+                                                        max(20, steps_cap // 2),
                                                         probe_note=probe_note2,
                                                         pre_recon=recon,
                                                         seed_note=AUDITOR_NOTE)
@@ -1105,8 +1356,6 @@ class Driver:
                             # 完成判定统一用入口快照 need 口径（与主流程一致）
                             if len(merged) >= need:
                                 outcome["status"] = "solved"
-            except BenchError as e:
-                self.log_event("restart_failed", code=code, error=str(e))
 
         # 经验归档：解出即蒸馏三账本为可复用 digest
         # （"成功解题自动归档经验"移植；内存态，上限 8 条）
@@ -1471,7 +1720,9 @@ class Driver:
                     _partial_now = self._has_landed_flags(ch.unique_code)
                     _budget_log = self._per_challenge_budget(
                         remaining, first_pass=(self._pass_n == 0),
-                        partial=_partial_now)
+                        partial=_partial_now,
+                        zero_retry=(self._pass_n != 0
+                                    and not _partial_now))
                 log.info("solving %s (score=%d flags=%d/%d) budget=%.0fmin%s",
                          ch.unique_code, ch.total_score,
                          ch.correct_flag_count, ch.flag_count,
@@ -1532,14 +1783,8 @@ class Driver:
 
                 with self._lock:
                     prev = self.results.get(ch.unique_code)
-                    if (prev and prev.get("status") == "solved"
-                            and len(outcome.get("flags") or [])
-                            < len(prev.get("flags") or [])):
-                        # 别用收旗更少的一轮覆盖已解出的一轮。扫尾会重解
-                        # （is_completed 是平台字段、滞后于本轮收旗），而
-                        # 重解那轮因 ch.correct_flag_count 已刷新、直接判
-                        # solved 跳过 recovery——于是它的 outcome 总是空的，
-                        # 会把驾驶舱契约与已收旗数一起抹掉。
+                    if self._outcome_is_thinner(outcome, prev):
+                        # 别用证据更少的一轮覆盖已解出的一轮（见上）。
                         outcome = dict(prev)
                     self.results[ch.unique_code] = outcome
                     # 容器纪律记账：尝试次数 + 累计墙钟（失速看门狗）

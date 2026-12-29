@@ -47,3 +47,12 @@
 ## 本地内容
 
 `skills/pentest-playbook/`、`skills/iot-firmware-pwn/` 由 9ue33 编写，MIT。
+
+## danielmiessler/SecLists（口令字典）
+
+- 仓库：https://github.com/danielmiessler/SecLists
+- 许可：MIT（`Passwords/Common-Credentials/10k-most-common.txt` 沿用上游许可）
+- 范围：只取 `10k-most-common.txt` 一份，落在 `vendor/passwords_top10k.txt`
+  （去重后 10001 条，~83KB），由 Dockerfile 拷进镜像
+  `/opt/agent/wordlists/passwords_top10k.txt`。Debian 不带 seclists，
+  这是「hydra/john 拿到字典才有意义」的最小补法。

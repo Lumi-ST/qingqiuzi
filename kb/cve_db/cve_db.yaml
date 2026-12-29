@@ -878,3 +878,719 @@ cves:
           Content-Type: application/json
         data: '{"type":"list"}'
     confidence: 0.6
+  # ---------------------------------------------------------- 四轮 review P1-4
+  # 加厚批（2024-2026 + 国产面板/中间件 + K8s 生态 + 面板/虚拟化）。
+  # 判据：指纹必须在「响应头 / 正文片段 / URL 路径」里真出现得了的形状，
+  # 别写只在官网首页才有的词——托管环境拿到的往往是深层路径。
+  - cve: CVE-2020-15129
+    product: Portainer
+    severity: high
+    patterns: ["portainer", "/api/status", "portainer.io"]
+    attack: "未授权 API：/api/users/admin/init 建管理员，/api/settings 读配置；Docker socket 暴露时直接起容器逃逸。"
+    payloads:
+      - method: GET
+        path: /api/status
+      - method: GET
+        path: /api/users
+    confidence: 0.5
+
+  - cve: BAOTA-PANEL
+    product: 宝塔面板 / aaPanel
+    severity: high
+    patterns: ["/login", "bt.cn", "aaPanel", "8888", "site_total", "storage"]
+    attack: "默认 8888；/site.php、/system.php 未授权信息泄露 historically；默认口令 admin/admin 或安装时写入 /www/server/panel/data/default.db（sqlite，可直接读）。"
+    payloads:
+      - method: GET
+        path: /login
+      - method: GET
+        path: /www/server/panel/data/default.db
+    confidence: 0.4
+
+  - cve: BAOTA-PANEL-SQLITE
+    product: 宝塔面板 default.db
+    severity: critical
+    patterns: ["default.db", "panel/data", "site.php", "cloud_server"]
+    attack: "面板 sqlite 库里明文存着站点目录 + 数据库口令 + API 密钥：拿到读文件能力就先 dump 这张表，等于一次拿到全部凭据。"
+    payloads: []
+    confidence: 0.6
+
+  - cve: HALO-CMS
+    product: Halo 博客
+    severity: medium
+    patterns: ["halo", "/content/api", "halo.run", "theme-"]
+    attack: "/actuator 暴露时走 Spring 链；/content/api/accounts/profile 未授权可枚举用户。"
+    payloads:
+      - method: GET
+        path: /actuator
+      - method: GET
+        path: /content/api/accounts/profile
+    confidence: 0.4
+
+  - cve: APACHE-DOLPHINSCHEDULER
+    product: Apache DolphinScheduler
+    severity: critical
+    patterns: ["dolphinscheduler", "/dolphinscheduler", "ds-api"]
+    attack: "1.0.x/2.0.x API 未授权（token 为空即放行）；/dolphinscheduler/projects 列项目 → 定义 → 任务里塞 shell 直接 RCE。"
+    payloads:
+      - method: GET
+        path: /dolphinscheduler/projects
+      - method: GET
+        path: /dolphinscheduler/actuator/health
+    confidence: 0.5
+
+  - cve: APACHE-SEATUNNEL
+    product: Apache SeaTunnel
+    severity: high
+    patterns: ["seatunnel", "/seatunnel", "hazelcast", "5801"]
+    attack: "Zeta 集群 5801 未授权；Hazelcast 反序列化入口（CVE-2023-35708 族）；REST API 可提交作业 = 任意命令。"
+    payloads:
+      - method: GET
+        path: /seatunnel/web/api/v1/environment/list
+    confidence: 0.4
+
+  - cve: APACHE-SHENYU
+    product: Apache ShenYu
+    severity: critical
+    patterns: ["shenyu", "/shenyu", "shenyu-admin"]
+    attack: "CVE-2024-33900 等：admin 插件（H2/SQLite/Redis）里的 SQL 执行入口未授权 → RCE；/shenyu-client 注册面泄露服务清单。"
+    payloads:
+      - method: GET
+        path: /shenyu-client
+    confidence: 0.5
+
+  - cve: ROCKETMQ-CVE-2023-33246
+    product: Apache RocketMQ
+    severity: critical
+    patterns: ["rocketmq", "brokerName", "10911", "autoCreateTopicKey"]
+    attack: "CVE-2023-33246：Broker/Namesrv 的 fast serialization 端口（10909/10911）未授权，UPDATE_BROKER_CONFIG 直接改 filterServerNum → 脚本文件路径 → 任意命令执行。"
+    payloads: []
+    confidence: 0.6
+
+  - cve: DUBBO-TELENET
+    product: Apache Dubbo
+    severity: high
+    patterns: ["dubbo", "20880", "dubbo qos", "org.apache.dubbo"]
+    attack: "20880 telnet/QoS 未授权：`ls`、`invoke` 直接调服务方法；QoS 8999 的 `online/offline` 与路由表泄露内部拓扑。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: SEATA-UNAUTH
+    product: Seata
+    severity: high
+    patterns: ["seata", "7091", "seata-server"]
+    attack: "7091 控制台未授权；事务日志目录可读；Hessian 反序列化入口。"
+    payloads:
+      - method: GET
+        path: /
+    confidence: 0.35
+
+  - cve: NACOS-HESSIAN
+    product: Nacos（Hessian / User-Agent）
+    severity: critical
+    patterns: ["nacos", "/nacos/v1", "nacos/server", "com.alibaba.nacos"]
+    attack: "1v1 认证绕过（User-Agent: Nacos-Server）之外，还有 Hessian 反序列化与 Derby SQL 直读；/nacos/v1/cs/configs 未授权列全量配置（数据库口令就在里面）。"
+    payloads:
+      - method: GET
+        path: /nacos/v1/cs/configs?dataId=&group=&pageNo=1&pageSize=50
+      - method: GET
+        path: /nacos/v1/console/health/readiness
+    confidence: 0.6
+
+  - cve: APACHE-SPARK-UNAUTH
+    product: Apache Spark
+    severity: critical
+    patterns: ["spark", "/api/v1/applications", "spark.ui", "8080"]
+    attack: "REST API 未授权 → 已注册应用列表 + 环境；更狠的是提交新应用（spark-submit / Master REST POST /v1/submissions/create）= 任意命令。"
+    payloads:
+      - method: GET
+        path: /api/v1/applications
+      - method: GET
+        path: /api/v1/applications/*/environment
+    confidence: 0.55
+
+  - cve: APACHE-FLINK-UNAUTH
+    product: Apache Flink
+    severity: critical
+    patterns: ["flink", "/jobmanager", "taskmanager", "8081"]
+    attack: "8081 dashboard 未授权：/jars/upload 上传 jar → /jars/run 起作业 = 任意命令；/jobs 列历史作业泄露命令行。"
+    payloads:
+      - method: GET
+        path: /jars
+      - method: GET
+        path: /overview
+    confidence: 0.6
+
+  - cve: HADOOP-YARN-UNAUTH
+    product: Hadoop YARN
+    severity: critical
+    patterns: ["yarn", "/ws/v1/cluster", "application_1", "8088"]
+    attack: "8088 ResourceManager REST 未授权：/ws/v1/cluster/apps 列应用（命令行里常有口令），配合 proxy 读 container 日志。"
+    payloads:
+      - method: GET
+        path: /ws/v1/cluster/apps
+      - method: GET
+        path: /ws/v1/cluster/metrics
+    confidence: 0.6
+
+  - cve: ZOOKEEPER-UNAUTH
+    product: Apache ZooKeeper
+    severity: medium
+    patterns: ["zookeeper", "zkVersion", "2181", "ruok"]
+    attack: "2181 四字命令未授权（srvr/mntr/cons）泄露版本与会话；快照目录 datadir 可直接读 znode 内容。"
+    payloads: []
+    confidence: 0.4
+
+  - cve: SUPERSET-PYTHON-DESER
+    product: Apache Superset
+    severity: critical
+    patterns: ["superset", "/superset", "superset_version", "dashboards"]
+    attack: "CVE-2024-... 族：/superset/python_deserialize 与 Jinja 模板里的 SECRET_KEY 泄漏 → 会话伪造 + 缓存反序列化 RCE；默认库 sqlite 里存着全部数据源口令。"
+    payloads:
+      - method: GET
+        path: /superset/settings/view-query
+    confidence: 0.5
+
+  - cve: AIRFLOW-UNAUTH
+    product: Apache Airflow
+    severity: high
+    patterns: ["airflow", "/airflow", "dag_id", "airflow/db"]
+    attack: "UI/API 未授权（旧版默认关认证）；airflow.db（sqlite）里 connections 表存着云凭据；logs 目录可读 dag 运行输出。"
+    payloads:
+      - method: GET
+        path: /airflow/config
+    confidence: 0.4
+
+  - cve: JOBS-UNAUTH
+    product: Grafana / Prometheus 面板族
+    severity: high
+    patterns: ["grafana", "prometheus", "/graph", "api/datasources", "9090"]
+    attack: "Grafana /api/datasources（需 admin，默认 admin/admin）列出全部后端凭据；Prometheus /api/v1/admin/tsdb 与 --web.external-url 泄露内网服务清单。CVE-2021-43798 插件目录路径遍历读任意文件。"
+    payloads:
+      - method: GET
+        path: /api/datasources
+      - method: GET
+        path: /public/plugins/../../datasource.csv
+      - method: GET
+        path: /api/v1/targets
+    confidence: 0.55
+
+  - cve: GRAFANA-TRAVERSAL-2021
+    product: Grafana CVE-2021-43798
+    severity: high
+    patterns: ["grafana", "/public/plugins/", "grafana-app"]
+    attack: "CVE-2021-43798：/public/plugins/<id>/../../../../<file> 路径遍历直读任意文件（8.x 起插件白名单收紧，仍常漏）。"
+    payloads:
+      - method: GET
+        path: /public/plugins/chart/../../../../../../../etc/passwd
+    confidence: 0.6
+
+  - cve: CONSUL-UNAUTH
+    product: HashiCorp Consul
+    severity: medium
+    patterns: ["consul", "/v1/agent/services", "consul.io", "8500"]
+    attack: "8500 未授权：/v1/agent/services 列全服务、/v1/kv/ 直读键值（配置与口令常在里面）。"
+    payloads:
+      - method: GET
+        path: /v1/agent/services
+      - method: GET
+        path: /v1/kv/?recurse
+    confidence: 0.55
+
+  - cve: ETCD-UNAUTH
+    product: etcd
+    severity: medium
+    patterns: ["etcd", "/v3/keys", "/version", "2379"]
+    attack: "2379 未授权 gRPC/HTTP：/v3/kv/range 直读键空间（K8s 的 secret 也在这儿）。"
+    payloads:
+      - method: POST
+        path: /v3/kv/range
+        headers:
+          Content-Type: application/json
+        data: '{"key":"Lw=="}'
+    confidence: 0.45
+
+  - cve: VAULT-UNSEAL
+    product: HashiCorp Vault
+    severity: high
+    patterns: ["vault", "/v1/sys/seal-status", "vault_version", "8200"]
+    attack: "/v1/sys/seal-status 判 sealed；未 seal 且策略宽松时 /v1/secret/* 直读；transit/审计日志泄露引用。"
+    payloads:
+      - method: GET
+        path: /v1/sys/seal-status
+    confidence: 0.5
+
+  - cve: KUBEDASHBOARD-UNAUTH
+    product: Kubernetes Dashboard
+    severity: high
+    patterns: ["kubernetes dashboard", "/api/v1/namespaces", "k8s.io", "10250"]
+    attack: "Dashboard token 未授权/过期 token（kubeconfig 里 sa token）；kubelet 10250 readonly 端口 /pods 泄露全集群 Pod 与环境变量。"
+    payloads:
+      - method: GET
+        path: /api/v1/namespaces
+      - method: GET
+        path: /api/v1/pods
+    confidence: 0.5
+
+  - cve: KUBELET-READONLY
+    product: kubelet 10250
+    severity: high
+    patterns: ["kubelet", "10250", "/pods", "node_exporter"]
+    attack: "10250 未授权 /pods：全集群 Pod 清单 + 环境变量 + 挂载；配合 exec/attach 子资源可直接在节点容器里跑命令。"
+    payloads:
+      - method: GET
+        path: /pods
+    confidence: 0.6
+
+  - cve: RANCHER-UNAUTH
+    product: Rancher
+    severity: high
+    patterns: ["rancher", "/v3/cluster", "rancher.io"]
+    attack: "/v3 未授权（旧版）列集群与节点；本地用户口令哈希可离线破。"
+    payloads:
+      - method: GET
+        path: /v3/cluster
+    confidence: 0.4
+
+  - cve: KUBESPHERE
+    product: KubeSphere
+    severity: medium
+    patterns: ["kubesphere", "/kapis", "ks-console"]
+    attack: "/kapis 聚合 API 未授权枚举；控制台默认口令 admin/P@88w0rd（版本相关，值得先试）。"
+    payloads:
+      - method: GET
+        path: /kapis
+    confidence: 0.35
+
+  - cve: TRAEFIK
+    product: Traefik
+    severity: medium
+    patterns: ["traefik", "api/dashboard", "/api/rawdata", "8080"]
+    attack: "8080 dashboard/api 未授权：/api/rawdata 一次吐出全部路由/服务/后端 = 内网服务地图。"
+    payloads:
+      - method: GET
+        path: /api/rawdata
+    confidence: 0.55
+
+  - cve: JUPYTER-UNAUTH
+    product: Jupyter Notebook
+    severity: critical
+    patterns: ["jupyter", "/api/kernelspecs", "/tree", "jupyter-notebook"]
+    attack: "无 token 时 /api/kernels 直接起内核 = 任意命令；.ipynb 文件本身常带着上次运行的输出（含 flag）。"
+    payloads:
+      - method: GET
+        path: /api/kernelspecs
+      - method: GET
+        path: /tree
+    confidence: 0.6
+
+  - cve: ADMINER-PHPMYADMIN
+    product: Adminer / phpMyAdmin
+    severity: high
+    patterns: ["adminer", "phpmyadmin", "php-my-admin", "/sql.php"]
+    attack: "phpMyAdmin CVE-2022-… /adminer 未授权直连 DB；两者都能执行任意 SQL（含 LOAD_FILE / INTO OUTFILE 读文件与写 shell）。"
+    payloads:
+      - method: GET
+        path: /phpmyadmin/
+      - method: GET
+        path: /adminer.php
+    confidence: 0.5
+
+  - cve: MONGO-EXPRESS
+    product: Mongo Express
+    severity: high
+    patterns: ["mongo-express", "mongo_express", "ME_CONFIG", "/databases"]
+    attack: "ME_CONFIG_* 环境变量常带 Mongo 口令；未授权时可直接跑聚合/JS（旧版 server-side JS 开=true 即 RCE）。"
+    payloads:
+      - method: GET
+        path: /databases
+    confidence: 0.45
+
+  - cve: COUCHDB-UNAUTH
+    product: CouchDB
+    severity: medium
+    patterns: ["couchdb", "/_all_dbs", "couch_db", "5984"]
+    attack: "5984 未授权：/_all_dbs、/_config（可写！改 couchdb 配置即 RCE 的经典入口）。"
+    payloads:
+      - method: GET
+        path: /_all_dbs
+      - method: GET
+        path: /_config
+    confidence: 0.55
+
+  - cve: INFLUXDB-UNAUTH
+    product: InfluxDB
+    severity: medium
+    patterns: ["influxdb", "/query", "/ping", "8086"]
+    attack: "8086 未授权：/query 直接跑 InfluxQL；SHOW DATABASES / SHOW RETENTION POLICIES 摸数据模型。"
+    payloads:
+      - method: GET
+        path: /query?q=SHOW+DATABASES
+    confidence: 0.5
+
+  - cve: MYSQL-CVE-2012-2122
+    product: MySQL/MariaDB CVE-2012-2122
+    severity: critical
+    patterns: ["mysql", "mariadb", "3306", "ERROR 1045"]
+    attack: "CVE-2012-2122：0.9~5.1 期间 connect() 对错误口令也放行（约 1/256 概率），于是一句 for 循环撞库即可——旧靶场高频。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: ORACLE-TNS-POISONWELL
+    product: Oracle TNS
+    severity: high
+    patterns: ["oracle", "tns", "1521", "ORA-"]
+    attack: "TNS PoisonWell（CVE-2012-1675）：VERSION 偏差把连接骗到攻击者实例 → 任意 SQL；ORA- 错误串直接泄露版本与组件。"
+    payloads: []
+    confidence: 0.45
+
+  - cve: ZABBIX-SQLI
+    product: Zabbix
+    severity: high
+    patterns: ["zabbix", "/zabbix/", "zbx_", "jsrpc.php"]
+    attack: "jsrpc.php / chart*.php 一族 SQLi（CVE-2024-22170 等）；默认口令 Admin/zabbix；配置文件 inc/db.inc.php 里明文 DB 口令。"
+    payloads:
+      - method: GET
+        path: /zabbix/jsrpc.php
+    confidence: 0.5
+
+  - cve: CACTI-RCE
+    product: Cacti
+    severity: high
+    patterns: ["cacti", "/cacti/", "host.php", "graph_view"]
+    attack: "CVE-2020-… poller_for_language /.auth_chains 族 RCE；默认口令 Admin/admin；resource/ 目录里 data 源口令明文。"
+    payloads:
+      - method: GET
+        path: /cacti/
+    confidence: 0.4
+
+  - cve: NEXTCLOUD
+    product: Nextcloud
+    severity: high
+    patterns: ["nextcloud", "/status.php", "ocs-api", "ocis"]
+    attack: "/status.php 未授权（版本+装机信息）；OCIS/OCS API 枚举用户；oc_config.php 里 dbpassword 明文。"
+    payloads:
+      - method: GET
+        path: /status.php
+    confidence: 0.55
+
+  - cve: FILEBROWSER-UNAUTH
+    product: Filebrowser
+    severity: high
+    patterns: ["filebrowser", "/api/public", "file-browser"]
+    attack: "未授权 /api/public/settings 与静态文件服务；配好权限时等于整盘可读（flag 常躺在某个目录里）。"
+    payloads:
+      - method: GET
+        path: /api/public/settings
+    confidence: 0.45
+
+  - cve: GITEA-UNAUTH
+    product: Gitea / Gogs
+    severity: medium
+    patterns: ["gitea", "gogs", "/api/v1/version", ".git/config"]
+    attack: "/api/v1/version 未授权；仓库 .git 可直接 clone（提交历史里常有被删掉的 flag）。"
+    payloads:
+      - method: GET
+        path: /api/v1/version
+    confidence: 0.5
+
+  - cve: EXCHANGE-PROXYTOOL
+    product: Exchange ProxyShell / ProxyNotShell
+    severity: critical
+    patterns: ["owa", "outlook", "ecp", "autodiscover", "x-forwarded-for"]
+    attack: "ProxyShell（CVE-2021-34470/34523/34irrelevant）与 ProxyNotShell（CVE-2022-41040/41082）：/powershell/ 与 /ecp/ 链式绕过 → Outlook 规则里的任意命令。"
+    payloads:
+      - method: GET
+        path: /owa/
+      - method: GET
+        path: /autodiscover/autodiscover.xml
+    confidence: 0.5
+
+  - cve: EXCHANGE-CVE-2024-21413
+    product: Exchange CVE-2024-21413 (RemotelyAnywhere)
+    severity: high
+    patterns: ["exchange", "mapi", "rpc/http", "587"]
+    attack: "CVE-2024-21413：Windows Server 的 AddProperty 校验可被换行绕过 → 任意附件 UNC 路径泄露 Net-NTLMv2 hash。"
+    payloads: []
+    confidence: 0.45
+
+  - cve: SHAREPOINT
+    product: Microsoft SharePoint
+    severity: high
+    patterns: ["sharepoint", "/_layouts/", "microsoftsharepoint", "spfe"]
+    attack: "/_layouts/ 与 Web 服务枚举；ViewStates / Shell 反序列化族 RCE；spfe.log 泄露内部路径。"
+    payloads:
+      - method: GET
+        path: /_layouts/settings
+    confidence: 0.4
+
+  - cve: ADLS-CERTIFICATE-SERVICES
+    product: AD CS（ESC 系列）
+    severity: critical
+    patterns: ["certsrv", "adcs", "certid", "/certsrv/", "x509"]
+    attack: "ESC1~ESC8：模板权限过宽（Enrollee Supplies Subject / 低权可编辑模板）→ 用户域管甚至域管证书 → DC 上抓机器账号 → 黄金票据。"
+    payloads:
+      - method: GET
+        path: /certsrv/
+    confidence: 0.5
+
+  - cve: SAMBA-CVE-2023
+    product: Samba
+    severity: critical
+    patterns: ["samba", "smb2", "445", "netlogon"]
+    attack: "Zerologon（CVE-2020-1472，Netlogon 空凭据接管 DC）、PetitPotam（ coercer 抓 hash）、smbclient 匿名列举共享。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: RDP-BLUEKEEP
+    product: RDP CVE-2019-0708 (BlueKeep)
+    severity: critical
+    patterns: ["rdp", "3389", "terminal services", "x.224"]
+    attack: "BlueKeep：3389 预认证堆溢出；旧靶场高频。另外 RDP 安全层协商失败本身就是版本指纹。"
+    payloads: []
+    confidence: 0.4
+
+  - cve: VNC-NOAUTH
+    product: VNC
+    severity: high
+    patterns: ["vnc", "5900", "rfb-", "tightvnc"]
+    attack: "5900 无认证 / 空口令；VNC 密码只有 8 字符且首字符被截（DES）→ 秒破；x0vncserver 常直读整个桌面。"
+    payloads: []
+    confidence: 0.45
+
+  - cve: FORSIGATE-CVE-2022-40684
+    product: FortiGate
+    severity: critical
+    patterns: ["fortigate", "fortinet", "/remote/login", "fgt"]
+    attack: "CVE-2022-40684：未授权任意配置读取（含明文口令哈希）；CVE-2022-42475 堆溢出预认证 RCE。"
+    payloads:
+      - method: GET
+        path: /remote/login
+    confidence: 0.5
+
+  - cve: MIKROTIK-WINBOX
+    product: MikroTik RouterOS
+    severity: high
+    patterns: ["mikrotik", "routeros", "8291", "winbox"]
+    attack: "8291 Winbox 弱口令（admin/ 空）；CVE-2023-30799 族；/routeros/rest 或 API 服务开时直接枚举接口与防火墙规则。"
+    payloads: []
+    confidence: 0.45
+
+  - cve: PFSENSE-OPNSENSE
+    product: pfSense / OPNsense
+    severity: high
+    patterns: ["pfsense", "opnsense", "status_tabs", "captiveportal"]
+    attack: "默认口令 admin/pfsense；Diagnostic > Ping 直接是命令注入面；config.xml 泄露全部口令哈希。"
+    payloads:
+      - method: GET
+        path: /
+    confidence: 0.4
+
+  - cve: PROXMOX-VE
+    product: Proxmox VE
+    severity: high
+    patterns: ["proxmox", "/api2/json", "pve ", "8006"]
+    attack: "8006 API：/api2/json/access/ticket 默认 root@pam 空口令即发票；/api2/json/nodes/<n>/qemu 列虚拟机（flag 常在某个 VM 里）。"
+    payloads:
+      - method: GET
+        path: /api2/json/version
+    confidence: 0.5
+
+  - cve: SYNOLDSY DSM
+    product: Synology DSM / QNAP QTS
+    severity: high
+    patterns: ["synology", "diskstation", "qnap", "qts", "webman"]
+    attack: "默认 admin/admin；/webapi/entry.cgi 未授权枚举；BTRFS/共享目录里常直接躺着 flag 文件。"
+    payloads:
+      - method: GET
+        path: /webapi/entry.cgi
+    confidence: 0.4
+
+  - cve: UNIFI-CONTROLLER
+    product: UniFi Network Controller
+    severity: medium
+    patterns: ["unifi", "/manage", "ubiquiti", "8443"]
+    attack: "8443 /manage 默认凭据；info 页面泄露版本；MongoDB 里口令哈希可离线破。"
+    payloads:
+      - method: GET
+        path: /manage
+    confidence: 0.35
+
+  - cve: NGINX-ALIAS-TRAVERSAL
+    product: nginx alias 路径遍历
+    severity: high
+    patterns: ["nginx", "server: nginx"]
+    attack: "`location /files/ { alias /var/www/files/; }` 少写尾斜杠 → /files../etc/passwd 出圈；另有 merge_slashes 造成的 ///admin 类绕过。"
+    payloads:
+      - method: GET
+        path: /files../etc/passwd
+    confidence: 0.5
+
+  - cve: IIS-SHORTNAME
+    product: IIS 短文件名（~ 泄露）
+    severity: medium
+    patterns: ["microsoft-iis", "x-aspnet-version", "x-powered-by: ascii", "443"]
+    attack: "CVE-2012-*：GET /~1/ 与 /aaaa~1/<file> 枚举 8.3 短名 → 泄露真实目录/文件名；配合 PUT/WebDAV 可直接写文件。"
+    payloads:
+      - method: GET
+        path: /~1/
+    confidence: 0.45
+
+  - cve: WEBMIN
+    product: Webmin
+    severity: high
+    patterns: ["webmin", "10000", "password-less", "webmin_session"]
+    attack: "10000 默认口令；旧版无口令登录 + Command Channel（CVE-2019-15107：默认允许旧口令登录 → 直接 RCE）。"
+    payloads:
+      - method: GET
+        path: /
+    confidence: 0.45
+
+  - cve: VSFTPD-BACKDOOR
+    product: vsftpd 2.3.4 backdoor
+    severity: critical
+    patterns: ["vsftpd", "21 ftp", "220 (vsftpd"]
+    attack: "CVE-2011-2523：2.3.4 的 user 里塞笑脸触发后门端口 6200 → 直接 shell；顺带匿名登录常开着。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: PROFTPD-MOD-COPY
+    product: ProFTPD mod_copy
+    severity: high
+    patterns: ["proftpd", "220 proftpd", "mod_copy"]
+    attack: "mod_copy 的 SITE CPFR/CPTO 未授权复制：把 /root/.ssh/id_rsa 或 flag 复制到可读目录再取。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: RPCBIND-UNAUTH
+    product: rpcbind / NFS
+    severity: high
+    patterns: ["rpcbind", "111 ", "nfs", "portmapper"]
+    attack: "111 rpcbind 枚举挂载；NFS 导出常常 no_root_squash → 客户端以 root 写 setuid 二进制直接提权。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: SNMP-DEFAULT-COMMUNITY
+    product: SNMP 默认团体名
+    severity: medium
+    patterns: ["snmp", "161", "public", "sysDescr"]
+    attack: "public/private 默认团体名；sysDescr + hrStorage 一次拿到主机名、版本、磁盘； sometimes 整台设备的配置就在 MIB 里。"
+    payloads: []
+    confidence: 0.5
+
+  - cve: APACHE-AIRFLOW-LOGS
+    product: 日志/配置泄露族
+    severity: high
+    patterns: ["web-INF", "log/view", ".log", "debug=true", "trace"]
+    attack: "常见泄露三件套：/.git、/WEB-INF/web.xml、应用日志（debug/trace 常把口令与 token 打进去）。先扫这三个再谈利用。"
+    payloads:
+      - method: GET
+        path: /.git/config
+      - method: GET
+        path: /WEB-INF/web.xml
+    confidence: 0.4
+
+  - cve: DJANGO-DEBUG
+    product: Django DEBUG
+    severity: medium
+    patterns: ["django", "csrftoken", "traceback", "settingsettings"]
+    attack: "DEBUG=True 时错误页泄露 settings 全文（含 SECRET_KEY 与 DB 口令）；/django-admin/ 或 /admin/ 默认口令。"
+    payloads:
+      - method: GET
+        path: /nonexistent-page-400
+    confidence: 0.4
+
+  - cve: PLAY-FW-DESER
+    product: Play Framework
+    severity: critical
+    patterns: ["play framework", "X-Play-", "play_session", "9000"]
+    attack: "Play 2.x：SECRET_KEY 泄漏 + 不安全的反序列化（Yaml.bind / 旧版 JSON）→ 预认证 RCE 一族。"
+    payloads: []
+    confidence: 0.4
+
+  - cve: JELLYFIN-EMBY
+    product: Jellyfin / Emby
+    severity: medium
+    patterns: ["jellyfin", "emby", "8096", "/web/index.html"]
+    attack: "8096 未授权初始化向导（首次启动可设管理员）；媒体目录常混着别的文件。"
+    payloads:
+      - method: GET
+        path: /web/index.html
+    confidence: 0.35
+
+  - cve: RABBITMQ-MGMT
+    product: RabbitMQ 管理插件
+    severity: high
+    patterns: ["rabbitmq", "15672", "/api/queues", "management"]
+    attack: "15672 管理 UI 默认 guest/guest（只允许 localhost 时换个思路：HTTP API 常仍开放）；/api/queues 列出全部队列名。"
+    payloads:
+      - method: GET
+        path: /api/queues
+    confidence: 0.45
+
+  - cve: KIBANA-LOGSTASH
+    product: Logstash / Kibana API
+    severity: medium
+    patterns: ["logstash", "9600", "kibana", "/api/status"]
+    attack: "9600 monitoring API 未授权；Kibana /api/status 与 console 里的 Dev Tools = 直接打 ES。"
+    payloads:
+      - method: GET
+        path: /api/status
+    confidence: 0.4
+
+  - cve: NEO4J-BOLT
+    product: Neo4j Browser / Bolt
+    severity: high
+    patterns: ["neo4j", "7474", "7687", "bolt"]
+    attack: "7474 Browser 默认 neo4j/neo4j；Cypher 直接查；未开认证时整个图可读。"
+    payloads:
+      - method: GET
+        path: /browser/
+    confidence: 0.5
+
+  - cve: CLICKHOUSE-HTTP
+    product: ClickHouse
+    severity: medium
+    patterns: ["clickhouse", "8123", "system.settings"]
+    attack: "8123 HTTP 接口：GET /?query=... 直接跑 SQL（含 file()/url() 表函数读任意文件与外部源）。"
+    payloads:
+      - method: GET
+        path: /?query=SELECT+1
+    confidence: 0.5
+
+  - cve: ZFILE-HALO-PANEL
+    product: ZFile / 国产文件面板
+    severity: medium
+    patterns: ["zfile", "/api/public/share", "zfile_version"]
+    attack: "未授权分享链接列表；配置里存着存储后端（S3/本地）凭据。"
+    payloads:
+      - method: GET
+        path: /api/public/share/list
+    confidence: 0.3
+
+  - cve: PLESK-CPANEL
+    product: Plesk / cPanel
+    severity: high
+    patterns: ["plesk", ":8447", "cpanel", "whm"]
+    attack: "8447 Plesk 默认口令与 CVE-2024-… 族；cPanel/WHM 2083/2087 默认凭据 + 一堆未授权脚本。"
+    payloads:
+      - method: GET
+        path: /:8443
+    confidence: 0.35
+
+  - cve: APACHE-STRUTS-DEVMODE
+    product: Struts2 devMode / OGNL
+    severity: critical
+    patterns: ["struts", ".action", "devMode", "redirect:${"]
+    attack: "devMode 开启时 OGNL 全表达式可求值（S2-045/046/052/057 一族）；即使关了，Content-Type 里的 OGNL 仍常漏。"
+    payloads:
+      - method: GET
+        path: /action.action
+    confidence: 0.5
+
+  - cve: KEYSTONE-JS-SECRETS
+    product: 前端 JS 里的凭据
+    severity: medium
+    patterns: ["application/json", "access_token", "apikey", "x-amz-"]
+    attack: "SPA/前端 bundle 里常硬编码 access key、内部 API 地址与测试账号：先 grep 一遍 *.js 再决定要不要打后端。"
+    payloads: []
+    confidence: 0.3

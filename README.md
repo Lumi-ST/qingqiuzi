@@ -1,4 +1,4 @@
-﻿# 青丘子 (Qingqiuzi)
+# 青丘子 (Qingqiuzi)
 
 九尾狐学者——腾讯 TSecBench 网络攻防评测的自研解题 Agent。
 
@@ -9,7 +9,7 @@
 
 - **单一模型链**——OpenAI 兼容接口，模型链可配（`.env`）
 - **八专家角色池驾驶舱**——指纹选角：题面/探针/账本信号确定性地选出 ≤3 条并行专家路线，契约 JSON 回报
-- **确定性攻击面**——crypto 解密管线（配方链 + 回放验证）+ 88 条 CVE 指纹直达，零 LLM 成本
+- **确定性攻击面**——crypto 解密管线（配方链 + 回放验证）+ 159 条 CVE 指纹直达，零 LLM 成本
 - **破甲教条**——拒答形状探测 + 专门 nudge，"靶场吞噬一切"
 - **三账本记忆**——ASSETS / FACTS / TRIED，解出题经验归档跨题注入
 - **预算与调度**——首轮快扫全部题、高分题优先排队、无新线索早停、已落旗题预算加倍
@@ -20,7 +20,7 @@
 - **findings 模型**——一条发现带档位 / 类别 / 位置 / 凭什么 / 怎么修，按（位置, 类别, 载荷）去重，模型判的档位与证据独立看差得多时自动标「复核」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
-- **332 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **379 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -140,7 +140,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            332 项
+tests/            379 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```

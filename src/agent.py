@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 
@@ -358,6 +359,10 @@ class Solver:
         self._flags_baseline = 0   # 跨 solve 旗子基线（solve() 开头快照）
         self.steps = 0
         self._last_new_info_step = 0
+        # 四轮 review P0-2：「新战利品」指纹集（值级去重，见 _progress_signal）。
+        # 跨 solve 保留——同一台靶机的同一个 host:port 不该每趟都续命。
+        self._prog_seen: set = set()
+        self._last_notes_bytes = 0
         # 反鬼打墙 / 链式 nudge 状态（每次 solve() 重新初始化）
         self._cmd_seen: dict = {}
         self._repeat_warns = 0
@@ -738,6 +743,8 @@ class Solver:
                 # passive flag detection on tool output（只产生候选；限量防刷屏）
                 if name != "report_flag":
                     self._flag_nudge(str(result), messages)
+                    # 四轮 review P0-2：早停判据不止认旗形状 token。
+                    self._progress_signal(str(result), name)
                 elif (len(self.flags_accepted) == 1 and not self._chain_nudged):
                     # 链式脱节的解药：第一面旗子落地后、模型飘走之前，
                     # 强制它把刚拿到的战利品（新主机/凭据/密钥/DB 行）
@@ -844,6 +851,12 @@ class Solver:
         """工具输出里的 flag 形状候选 -> 提醒模型去 report_flag（限量防刷屏）；
         同时记账进 _harvested，供收尾天胡扫射自动提交。"""
         candidates = 0
+        # 四轮 review P2-3：先按已学前缀放宽扫一遍（补 FLAG_RE 漏的真旗子）
+        for m in self._prefix_harvest(result):
+            if m in self._harvested or len(self._harvested) >= 30:
+                continue
+            self._harvested.append(m)
+            self._last_new_info_step = self.steps   # 新信息 = 停转计数器重置
         for m in FLAG_RE.findall(str(result)):
             if m in self.flags_accepted or m in self.flags_rejected:
                 continue
@@ -856,6 +869,90 @@ class Solver:
             candidates += 1
             if candidates >= 5:
                 break
+
+    # ---------------------------------------------------- progress / info gain
+    # 四轮 review P0-2：早停判据原先只认两件事——「新旗形状 token」和
+    # 「旗被收下」。于是一道非花括号 flag（`flag: abc123`、藏在
+    # /root/flag.txt 里的裸串）或者刚拿到 shell 还没 dump 的题，24 步就被
+    # 截断，槽位白白让走。改成认「可辨认的新战利品」：
+    #   新 uid（拿到 shell / 提权）、新 host:port、新凭据对、
+    #   新 200 响应 URL、notes 账本变长。
+    # 每条按「值」去重（_prog_seen）：同一个 host 反复打不会一直续命，
+    # 真在原地打转时早停仍然数得到。
+    _PROG_UID = re.compile(r"uid=(\d+)\(([^)]*)\)")
+    _PROG_HOST = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9._-]+):(\d{2,5})\b")
+    _PROG_CRED = re.compile(
+        r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|user|username)"
+        r"\b\s*[:=]\s*(\S+)")
+    _PROG_URL = re.compile(r"url=(\S+)")
+
+    def _prefix_harvest(self, text) -> list:
+        """四轮 review P2-3：按已收旗前缀动态放宽的收割。
+
+        FLAG_RE 是保守版（前缀 ≤20 个 \\w、体内不许换行、≤300 字符），
+        于是 `flag{base64==\n多行}`、`tsec{a-b_c.d}` 这类真旗子会被漏掉。
+        本题一旦收过旗，前缀就是平台亲手告诉我们的——按那个前缀重扫一遍，
+        体内只要求「非 } 的任意内容」，比猜正则靠谱。
+        """
+        s = str(text or "")
+        if not s:
+            return []
+        out: list = []
+        seen: set = set()
+        for f in list(self.flags_accepted) + list(self._harvested):
+            m = re.match(r"^([A-Za-z0-9_]{1,20})\{", str(f))
+            if not m:
+                continue
+            pre = m.group(1)
+            if pre in seen:
+                continue
+            seen.add(pre)
+            rx = re.compile(re.escape(pre) + r"\{(.{1,400}?)\}", re.S)
+            for mm in rx.finditer(s):
+                tok = pre + "{" + mm.group(1) + "}"
+                # 只滤掉「平台已经判过错的」与重复项：前缀本来就是从已收旗
+                # 学来的，再拿 flags_accepted 滤一遍会把种子旗自己滤没。
+                if (tok not in self.flags_rejected and tok not in out):
+                    out.append(tok)
+        return out[:8]
+
+    def _notes_bytes(self) -> int:
+        """notes 账本当前字节数（拿不到就算 0）。"""
+        try:
+            p = os.path.join(self.ex.workdir, "notes_%s.md" % self.code)
+            return os.path.getsize(p)
+        except (OSError, AttributeError):
+            return 0
+
+    def _progress_signal(self, text, name: str = "") -> bool:
+        """工具输出里有没有「新战利品」。有 -> 重置停转计数器。"""
+        s = str(text or "")
+        if not s or s.startswith(("tool error:", "HTTP error:")):
+            return False
+        fresh: list = []
+        for m in self._PROG_UID.finditer(s):
+            fresh.append("uid:" + m.group(0))
+        for m in self._PROG_HOST.finditer(s):
+            fresh.append("hp:%s:%s" % (m.group(1), m.group(2)))
+        for m in self._PROG_CRED.finditer(s):
+            fresh.append("cred:%s=%s" % (m.group(1).lower(), m.group(2)[:48]))
+        if name == "http":
+            for m in self._PROG_URL.finditer(s):
+                fresh.append("url:" + m.group(1)[:80])
+        nb = self._notes_bytes()
+        if nb and nb != self._last_notes_bytes:
+            fresh.append("notes:%d" % nb)
+        self._last_notes_bytes = nb
+        new = [f for f in dict.fromkeys(fresh) if f not in self._prog_seen]
+        if not new:
+            return False
+        for f in new:
+            if len(self._prog_seen) < 500:
+                self._prog_seen.add(f)
+        self._last_new_info_step = self.steps
+        self.log.info("solver %s: new progress at step %d (%s)",
+                      self.code, self.steps, new[0][:60])
+        return True
 
     # -------------------------------------------------------------- hail mary
     def _hail_mary(self, ch, messages: list, limit: int = 6) -> None:

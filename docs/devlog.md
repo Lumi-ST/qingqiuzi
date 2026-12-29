@@ -491,6 +491,80 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
 - 332 tests OK；README 同步（测试计数、`--code`/`PENTEST_CODE`、
   「三条容易误报的线」小节、`--chat` 预算、三处措辞钩子表）。
 
+## 第四轮专家 review（八条逐条验真后全修）
+
+外部 review 给了 8 条意见。**先逐条读代码验真，8 条全为真**，没有一条是
+「看着像问题其实不是」。逐条落地：
+
+- **P0-1 零旗不等于靶场坏了**（`driver._range_broken` + recovery 分流）。
+  原来只要 `status != solved` 就 `close → sleep(3) → start`，把立足点
+  （shell / 会话 / 已试凭据 / cwd 里落下的文件）全清空重打——刚拿到 shell
+  还没 dump 的题最亏。现在先判「靶场是不是真坏了」：watchdog 超时、探针
+  明确 PROBE FAILED、或平台对账显示容器不在 running，才换一台；三条都不
+  命中就**原地接着打**（`range_kept` 事件）。另加
+  `AGENT_SKIP_RECOVERY_ON_STALL`（默认开）：早停 + 零旗 = 模型自认没线索，
+  干脆不进 recovery，别把剩余 deadline（最多 10min）喂给驾驶舱。
+- **P0-2 早停判据不止认旗形状 token**（`agent._progress_signal`）。
+  原来只有「新旗形状 token」和「旗被收下」两件事会重置停转计数器，于是
+  非花括号 flag、或刚拿到 shell 还没 dump 的题 24 步就被截断。现在认
+  「可辨认的新战利品」：新 uid / 新 host:port / 新凭据对 / 新 200 响应
+  URL / notes 账本变长，**每条按值去重**——同一个 host 反复打不会一直
+  续命，真在原地打转时早停仍然数得到。
+- **P0-3 平台已计分的旗要跨分支读回来**（`driver._live_flags`）。
+  timeout / solver_crash 两个分支原先不看 report，`outcome["flags"]` 是空的
+  ——平台已经计分，results / `_has_landed_flags` / partial 优先 / 零旗上限
+  四处全都看不见。现在 `_report_flag` 是唯一收口，三处记账（correct /
+  变体 / duplicate）都按 code 记进 `_live_flags`，两个分支直接读。
+  连带修掉一个真 bug：`_live_flags` 一上，扫尾重解那轮的旗数与已解出那轮
+  拉平，「别用更薄的一轮覆盖」守卫（只比旗数）失效，驾驶舱契约与真实步数
+  被抹掉——守卫扩成 `_outcome_is_thinner`（旗数 + routes + steps 三项证据）。
+- **P1-1 http 工具被自签证书挡在门外**（`tools.http` + `Config.http_verify`）。
+  recon 用 `curl -k` 打得通，模型的 `http` 工具却 `CERTIFICATE_VERIFY_FAILED`
+  ——同一台靶机两套结论。默认挂不校验的 HTTPSHandler，`AGENT_HTTP_VERIFY=1`
+  才走系统 CA。
+- **P1-2 工具清单按「打到一半发现没工具」的代价补齐**（Dockerfile）。
+  openssh-client/sshpass/telnet、gcc/g++/make/gdb/strace/ltrace/z3、
+  default-jre-headless、redis/mysql/postgres/sqlite 客户端、ffuf、
+  imagemagick/tshark/hashcat/libimage-exiftool-perl、proxychains4/ldap-utils。
+  字典侧零下载解决：口令 vendor 一份 SecLists `10k-most-common`
+  （10001 条 / 83KB，ATTRIBUTION 记账），路径白拿 **dirb 自带**的
+  common.txt（4614 行 ≈ 常用 top-5k）/ big.txt（20469 行）+ `vulns/`
+  一整套中间件指纹字典（tomcat/jboss/weblogic/sharepoint/oracle/axis…）。
+- **P1-3 recon 三处数据流**（`driver._auto_recon`）。① `facts` 只有
+  headers/body、没有 URL → `cve_match._target_of()` 抽不到根 → payload 里的
+  `{target}` 一直不替换；现在 `## Targets` 同时进 parts（模型看）和
+  facts（`{target}` 用）。② 缓存只按 code 键 → pass2 换了新容器/新地址会
+  复用上一台的地图；现在键带地址 md5 摘要，地址没变照旧命中。③ 裸地址先
+  http+https 各 `curl -m 8` 才走 tcp banner，多等 ~16s；现在非常规端口
+  （非 80/443/8080/8443）直接走 banner 探针。
+- **P1-4 CVE 库加厚 + 命中即扫**（`kb/cve_db/cve_db.yaml` + `_auto_recon`）。
+  88 → **159 条**（国产面板/宝塔、RocketMQ/Dubbo/SeaTunnel/ShenYu、
+  Spark/Flink/YARN/ZooKeeper、Superset/Airflow/Jupyter、etcd/Consul/Vault、
+  kubelet/KubeDashboard/Rancher/KubeSphere、FortiGate/MikroTik/pfSense/
+  Proxmox/群晖、Exchange ProxyShell/AD CS、nginx alias 遍历、IIS 短名…）。
+  另加：recon 命中指纹时自动跑匹配到的 nuclei 模板（≤4 个、`timeout 60`
+  封顶）——模板库一直躺在镜像里等人想起来调。
+- **P2-1 预算与步数分档**（`Config.zero_retry_min` / `deep_steps_cap` +
+  `driver._steps_cap_for`）。零旗重打轮还按 `per_challenge_min`（20min）算
+  下限：37 题 × 20min ÷ 3 并发 ≈ 247min，而扫尾趟只剩 35min——一半题连开
+  都开不起来。新增零旗档（默认 10min）。反向的缺口同样真：深挖趟单题能拿
+  到 40~90min，90 步会在 ~20min 就断——有预算没步数等于白留，步数按
+  每步 ~30s 折算放大到 `deep_steps_cap`（默认 150），首轮不放大。
+- **P2-2 knowledge 选路按命中数打分**（`knowledge.select_playbooks`）。
+  原来 `selected[:3]` 按**规则表顺序**取前 3：一道「内网 + Web + 提权」的
+  题，web.md 永远排在 pivot.md / privesc.md 前面——谁写在前谁赢，跟题面
+  重心无关。改成关键词命中数排序（长词加权）、同分保持原序，另加注入
+  字符上限（超额度的 playbook 明说被跳过了，不静默丢）。
+- **P2-3 flag 变体与收割放宽**（`driver._flag_norm_variants` +
+  `agent._prefix_harvest`）。变体从「大小写两种」扩成：去包裹引号 / 去尾部
+  标点 / 空白归一 / URL-decode / 前缀大小写翻转（含**已学旗前缀**，不再是
+  硬编码的 "flag"）/ swapcase，上限 6 个。收割侧：`FLAG_RE` 是保守版
+  （前缀 ≤20 个 `\w`、体内不许换行），本题一旦收过旗，前缀就是平台亲手
+  告诉我们的——按那个前缀重扫一遍，补它漏掉的真旗子。
+- **379 tests OK**（+47）：新增 `tests/test_round4_review.py` 43 项，覆盖
+  八条里每一条的判据与回退开关；`.env.example` 补四个新旋钮说明；
+  README 同步计数（159 条 CVE / 379 项测试）。
+
 ### 待办（v0.2+）
 
 - [ ] retester 独立复核（冠军系统：提交后第二双眼睛验 flag）
@@ -510,7 +584,7 @@ scope allowlist 与限速；半有的是危险操作（我们是**硬挡不是�
       `AGENT_COCKPIT_ROUTES` 选路（0/1 = 旧版单发 recovery）
 - [ ] 二进制三件套（参考系统 rev.py）：bin_triage 静态勘查（file/checksec/r2
       导入/函数数/高熵段）→ bin_run 本地回放候选密钥 → bin_angr 符号执行 keygen
-- [x] CVE 指纹→模板直达层（**cve_match 工具**：88 条指纹命中即给攻击路径 +
+- [x] CVE 指纹→模板直达层（**cve_match 工具**：159 条指纹命中即给攻击路径 +
       内置 payload + nuclei 模板路径；pyyaml 优先、迷你读取器降级，零 LLM 成本）
 - [x] 确定性解密管线（**crypto.probe**：编码族 + 单字节 XOR 穷举 + crib keystream
       重复密钥 XOR + RC4 + 两级链，逐配方回放验证；crypto_probe 工具暴露给模型）

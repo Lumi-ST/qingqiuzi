@@ -120,6 +120,20 @@ class Config:
     no_info_exit_steps: int = 24          # 连续无新 flag 线索步数 -> 提前结束本次 solve
     partial_recovery_extra: int = 5       # 已收部分旗的题：recovery 额外预算下限（分钟）
     partial_budget_mult: float = 1.5      # 已落旗题的后续轮次预算下限倍率
+    # --- 四轮 review：零旗重打轮的下限 + 停滞早退不再无脑重启靶场 ---
+    # per_challenge_min（20min）是「首攻深挖」的口径。扫尾趟里零旗题还按
+    # 20min 算下限：37 题 × 20min ÷ 3 并发 ≈ 247min，而趟次只剩 35min —
+    # 一半题连开都开不起来。零旗重打按 zero_retry_min 起步。
+    zero_retry_min: int = 10
+    deep_steps_cap: int = 150             # 深挖趟单题步数上限（按预算放大）
+    # 靶场没坏（容器还在跑 / 探针没失败）时，零旗不再强制 close→start。
+    # 原来只要 status != solved 就重启，把 shell / 会话 / 已试凭据全清空——
+    # 刚拿到 shell 还没 dump 的题最亏。
+    skip_recovery_on_stall: bool = True
+    # --- 四轮 review：http 工具证书校验（靶场普遍自签）---
+    # recon 用 curl -k 打得通，模型的 http 工具 CERTIFICATE_VERIFY_FAILED
+    # 直接失败——同一台靶机两套结论。默认不校验（渗透场景证书本来就不该挡路）。
+    http_verify: bool = False
     # --- Runtime paths ---
     workdir: str = "/work"
     state_dir: str = "/work/.state"
@@ -179,6 +193,12 @@ class Config:
             no_info_exit_steps=_env_int("AGENT_NO_INFO_EXIT_STEPS", 24),
             partial_recovery_extra=_env_int("AGENT_PARTIAL_RECOVERY_EXTRA", 5),
             partial_budget_mult=_env_float("AGENT_PARTIAL_BUDGET_MULT", 1.5),
+            zero_retry_min=_env_int("AGENT_ZERO_RETRY_MIN", 10),
+            deep_steps_cap=_env_int("AGENT_DEEP_STEPS_CAP", 150),
+            skip_recovery_on_stall=_env("AGENT_SKIP_RECOVERY_ON_STALL", "")
+            .lower() not in ("0", "false", "no"),
+            http_verify=_env("AGENT_HTTP_VERIFY", "").lower()
+            in ("1", "true", "yes"),
             workdir=_env("AGENT_WORKDIR", "/work"),
             state_dir=_env("AGENT_STATE_DIR", "/work/.state"),
             vpn_config=_env("VPN_CONFIG_PATH"),
@@ -231,6 +251,11 @@ class Config:
             self.partial_recovery_extra = 0
         if self.partial_budget_mult < 1.0:
             self.partial_budget_mult = 1.0
+        # 零旗重打下限不该高过深挖上限（否则 lo > hi 会拿到 hi 之前的怪值）
+        if self.zero_retry_min < 1:
+            self.zero_retry_min = 1
+        if self.deep_steps_cap < self.max_steps_per_challenge:
+            self.deep_steps_cap = self.max_steps_per_challenge
         # 专家 review（二轮）小项 b：AGENT_MODELS 漏配不进 problems——driver
         # 见到非空 problems 直接 return 2，会打挂注入假 llm 的测试（它们不读
         # models）。空链的判死落在 preflight（fail-closed，见 driver 预检段）。

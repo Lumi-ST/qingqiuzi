@@ -19,6 +19,7 @@ import re
 import shlex
 import signal
 import subprocess
+import ssl
 import threading
 import time
 import urllib.error
@@ -244,11 +245,17 @@ def _mini_yaml_cves(text: str) -> list:
 
 class ToolExecutor:
     def __init__(self, workdir: str, state_dir: str, on_report_flag=None,
-                 shell_bin: str | None = None, scope=None, on_finding=None):
+                 shell_bin: str | None = None, scope=None, on_finding=None,
+                 http_verify: bool = False):
         self.workdir = workdir
         self.state_dir = state_dir
         self.shell_bin = shell_bin or os.environ.get("TSEC_SHELL", "bash")
         self.on_report_flag = on_report_flag   # callable(code, flag) -> dict
+        # 四轮 review P1-1：靶场普遍自签证书（渗透场景证书本来就不该挡路）。
+        # recon 用 `curl -k` 打得通，模型的 http 工具却 CERTIFICATE_VERIFY_FAILED
+        # ——同一台靶机两套结论。http_verify=False（默认）时挂一个不校验的
+        # HTTPSHandler；True 走系统 CA（外网抓资料时才需要）。
+        self.http_verify = bool(http_verify)
         # --- 授权范围闸门（专家 review：闸门要落在工具层，不能只靠提示词）---
         # scope 为 None 时完全不拦（平台版默认：平台每题只给一个 IP，
         # 五十题的并集当范围没有意义）。渗透版从靶机地址推出范围。
@@ -526,6 +533,14 @@ class ToolExecutor:
             ScopedRedirect.scope = self.scope
             handlers.append(ScopedRedirect())
         opener = urllib.request.build_opener(*handlers)
+        if not self.http_verify:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            # HTTPSHandler 必须排在 cookie/redirect 处理器之后：urllib 取最后
+            # 一个同类处理器，而这里没有别的 HTTPSHandler，顺序无冲突。
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=ctx), *handlers)
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         t0 = time.time()
         try:

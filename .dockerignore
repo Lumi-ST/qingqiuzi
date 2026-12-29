@@ -1,0 +1,14 @@
+**/__pycache__/
+*.pyc
+*.tar.gz
+*.tar
+*.tgz
+work/
+.local-results/
+.git/
+.github/
+docs/
+tests/
+.env
+.env.tencent
+server-creds*

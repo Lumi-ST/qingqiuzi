@@ -28,6 +28,17 @@ RUN sed -i -E 's/^(Components:.*)$/\1 non-free non-free-firmware/' /etc/apt/sour
 # Core toolkit — every package below is verified present in bookworm (main/non-free).
 # NOTE: radare2 & upx-ucl were dropped: they are NOT in bookworm (removed from the suite);
 # binary/pwn work is covered by pwntools + binutils + file below.
+# 四轮 review P1-2：清单按专家逐条核过（bookworm-slim + non-free 实测全有）。
+# 缺口按「打到一半发现没工具」的代价排序：
+#   openssh-client/sshpass/telnet —— ssh 口令爆破与协议题客户端，没它半瘫；
+#   gcc/g++/make/gdb/strace/ltrace/z3 —— 靶机上现编现调（堆题、提权题、
+#     编译型 payload、符号执行）；
+#   default-jre-headless —— Java 反序列化题（Shiro/Fastjson/Jolokia）没 JVM 白搭；
+#   redis-tools/default-mysql-client/postgresql-client/sqlite3 —— 库客户端；
+#   ffuf —— 比 gobuster 快一个量级的模糊器；
+#   imagemagick/tshark/hashcat/libimage-exiftool-perl —— 隐写、抓包、
+#     哈希破解、EXIF（图片题的 flag 常躺在元数据里）；
+#   proxychains4/ldap-utils —— 内网穿透与 LDAP 题。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-venv python3-pip \
         curl wget jq git ca-certificates \
@@ -38,6 +49,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         smbclient \
         binwalk file binutils \
         tmux procps \
+        openssh-client sshpass telnet \
+        gcc g++ make gdb strace ltrace z3 libz3-dev \
+        default-jre-headless \
+        redis-tools default-mysql-client postgresql-client sqlite3 \
+        ffuf imagemagick tshark hashcat \
+        libimage-exiftool-perl ldap-utils proxychains4 \
     && rm -rf /var/lib/apt/lists/*
 
 # Python offensive libraries in a venv (avoids PEP 668 system-pip blocks).
@@ -51,6 +68,11 @@ RUN pip install --no-cache-dir --retries 10 --timeout 120 \
 RUN pip install --no-cache-dir --retries 10 --timeout 120 \
         -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
         impacket requests pyyaml
+# z3 的 Python 绑定（apt 的 z3 是 C 库；pwntools 的 z3 后端要 pip 包）。
+# || true：装不上也不该拖垮构建——符号执行是锦上添花，不是主路径。
+RUN pip install --no-cache-dir --retries 10 --timeout 120 \
+        -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
+        z3-solver || true
 
 # nuclei v3 + template library (templated scanning; the kb/
 # manuals all reference nuclei, so the binary must actually be in the image).
@@ -58,6 +80,9 @@ RUN pip install --no-cache-dir --retries 10 --timeout 120 \
 # scp'd — the CN build server's GitHub routes top out at ~120KB/s via proxies).
 # Build-time verification: `nuclei -version` must succeed or the build fails.
 COPY vendor/nuclei.zip /tmp/nuclei.zip
+# 口令字典（四轮 review P1-2）：Debian 没有 seclists/rockyou，vendor 一份
+# SecLists 10k-most-common（~83KB / 10001 条，零网络成本）。
+COPY vendor/passwords_top10k.txt /tmp/passwords_top10k.txt
 # NOTE: plain `install` (not a for-loop test) — a trailing false test in the
 # loop would poison the && chain's exit status and fail the build.
 RUN cd /tmp && unzip -o nuclei.zip && \
@@ -73,20 +98,72 @@ RUN mkdir -p /work /opt/agent && cd /tmp && tar xzf templates.tar.gz && \
     ln -sf /opt/agent/nuclei-templates /root/nuclei-templates && \
     ln -sf /opt/agent/nuclei-templates /work/nuclei-templates
 
-# Small built-in wordlists (no rockyou/seclists in image to stay lean)
+# Built-in wordlists (no rockyou/seclists in image to stay lean).
+# run 81271 复盘：26 条口令 / 53 条路径对 hydra / gobuster 太薄——扩成常见
+# 弱口令与 Web 路径子集（仍为纯文本，几十 KB，零额外依赖）。
 RUN mkdir -p /opt/agent/wordlists && \
-    printf '%s\n' admin password 123456 root toor test 12345678 qwerty \
-        password123 admin123 letmein welcome login P@ssw0rd \
-        user guest oracle postgres mysql redis secret changeme \
-        default system manager administrator > /opt/agent/wordlists/passwords.txt && \
-    printf '%s\n' admin login index.html config.php .env .git/HEAD backup.zip \
-        www.zip site.zip database.sql db.sql phpinfo.php info.php test.php \
-        robots.txt sitemap.xml server-status actuator health swagger-ui.html \
-        api api/v1 console debug uploads static assets js css img flag \
-        backup .backup old private hidden secret internal dashboard wp-login.php \
-        .svn/entries WEB-INF/web.xml .DS_Store thunder.exe \
-        shell.php cmd.php upload.php file.php download.php include \
-        .well-security .bash_history .ssh/id_rsa > /opt/agent/wordlists/paths.txt
+    printf '%s\n' \
+        admin password 123456 12345678 123456789 1234567 111111 000000 666666 888888 \
+        123123 123321 1234 12345 1234567890 123456a a123456 aa123456 abc123 abc123456 \
+        qwerty qwerty123 qwertyuiop qwe123 qweasd asd123 zxc123 1qaz2wsx 1q2w3e4r 1q2w3e \
+        1qazxsw2 zxcvbnm asdfgh letmein welcome login guest guest123 test test123 user user123 \
+        admin123 admin888 admin@123 admin1234 admin@123456 Admin123 Admin@123 administrator \
+        P@ssw0rd Passw0rd p@ssw0rd passw0rd password1 password123 password! Password123 \
+        root toor root123 root1234 root@123 changeme secret iloveyou sunshine princess dragon \
+        monkey football baseball shadow master superman batman trustno1 \
+        default system manager system123 sysadmin sysadmin123 superadmin superadmin123 iamadmin \
+        deploy deploy123 dev dev123 ops ops123 prod prod123 backup backup123 temp temp123 \
+        demo demo123 sample sample123 oracle postgres mysql redis mongo mongodb \
+        elastic elasticsearch tomcat weblogic jenkins gitlab nacos activemq \
+        ftp ftpuser www www-data apache nginx ubuntu centos sa sa123 \
+        112233 121212 131313 232323 654321 987654321 147258 147258369 159357 258456 \
+        789456 102030 314159 5201314 11223344 00000000 11111111 66666666 88888888 \
+        > /opt/agent/wordlists/passwords.txt && \
+    printf '%s\n' \
+        admin login logout register signup signin index.html index.php index.jsp index.asp \
+        home dashboard console manager management manage panel cpanel administrator admin.php \
+        admin/login.php login.php login.jsp login.action user users profile account accounts \
+        api api/v1 api/v2 swagger swagger-ui.html swagger/index.html v2/api-docs v3/api-docs \
+        openapi.json docs api-docs actuator actuator/health actuator/env actuator/mappings \
+        actuator/heapdump actuator/beans env health info metrics debug trace status \
+        server-status server-info phpinfo.php info.php test.php phpinfo robots.txt sitemap.xml \
+        .git/HEAD .git/config .svn/entries .env .env.bak .env.local .DS_Store .htaccess \
+        .htpasswd .bash_history .ssh/id_rsa WEB-INF/web.xml META-INF/MANIFEST.MF \
+        wp-login.php wp-admin wp-content wp-config.php wp-json xmlrpc.php .well-known \
+        uploads upload files file download downloads images img static assets js css media \
+        backup backup.zip backup.tar.gz www.zip site.zip web.zip source.zip src.zip \
+        database.sql db.sql dump.sql data.sql flag flag.txt flags secret secrets private hidden \
+        internal config config.php config.json config.yml config.yaml config.bak configuration \
+        settings db database sql test tmp temp old new beta dev develop staging stage prod \
+        production demo example sample readme.txt README.md CHANGELOG.md crossdomain.xml \
+        clientaccesspolicy.xml web.config app.config application.yml application.properties \
+        bootstrap.yml log logs error.log access.log debug.log \
+        shell.php cmd.php upload.php file.php download.php include.php include \
+        template templates views adminer.php phpmyadmin phpMyAdmin pma myadmin mysql redis \
+        spring jolokia jolokia/list druid druid/index.html druid/login.html nacos nacos/v1 \
+        console/ solr solr/admin jenkins jenkins/script groovy zabbix kibana elasticsearch \
+        grafana harbor nexus gitea gitlab gitlab/users/sign_in \
+        h2-console h2-console/login.jsp jmx-console invoker web-console uddiexplorer echo \
+        oa weaver e-cology seeyon eportal officeServer uclient general e/ plus/ dede forum \
+        misc.php k3 landray ezoffice sys/ui thunder.exe \
+        .backup .well-security \
+         > /opt/agent/wordlists/paths.txt
+
+# 字典装配（四轮 review P1-2）：
+#   口令侧 —— vendor 的 top-10k（Debian 无 seclists/rockyou）；
+#   路径侧 —— 白拿 dirb 自带字典：common.txt 4614 行（≈ 常用 top-5k 路径）、
+#     big.txt 20469 行，外加 vulns/ 一整套中间件指纹字典（tomcat / jboss /
+#     weblogic / sharepoint / oracle / axis / ...）——国产 OA 与 Java
+#     中间件题正对味。全部本地 cp，零下载。
+RUN cp /tmp/passwords_top10k.txt /opt/agent/wordlists/passwords_top10k.txt && \
+    for w in common big small; do \
+      [ -f "/usr/share/dirb/wordlists/$w.txt" ] && \
+      cp "/usr/share/dirb/wordlists/$w.txt" "/opt/agent/wordlists/dirb_$w.txt" || true; \
+    done; \
+    for v in /usr/share/dirb/wordlists/vulns/*.txt; do \
+      [ -f "$v" ] && cp "$v" "/opt/agent/wordlists/dirb_vuln_$(basename "$v")" || true; \
+    done; \
+    wc -l /opt/agent/wordlists/*.txt
 
 COPY src/ /opt/agent/src/
 # Offline skill/knowledge base (GTFOBins recipes, payload collections, 6 pentest
