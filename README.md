@@ -16,9 +16,11 @@
 - **步骤白话流**——每一步配一句人话（确定性映射，零 token、每步必有）：运行日志 / `events.jsonl` / 报表页时间线 / 渗透报告四处同源
 - **人话层**——把工具原始输出压成「要紧 / 要处理 / 留意 / 没问题」四档结论表，附「所以呢 / 下一步做什么」；零参数开场，不给靶机也照样能问
 - **防呆层**——地址写坏当场修、`localhost` 陷阱当场说破、预算换算成「够不够打深」、报告自述「范围与方法」：没打到的算「没看」，不算「没有」
+- **授权范围闸门**——出网的每一跳都过闸：http 的重定向逐跳查、shell 里认出的主机与 CIDR、tcp 连的地址，圈外就挡下并说清理由；报告记「出圈 N 次」
+- **findings 模型**——一条发现带档位 / 类别 / 位置 / 凭什么 / 怎么修，按（位置, 类别, 载荷）去重，模型判的档位与证据独立看差得多时自动标「复核」
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；`docker save | gzip` 后 435MB，开机即解题
-- **244 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **301 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -99,6 +101,7 @@ python3 src/pentest.py -t 10.0.0.5:1337 -g "协议题" --chat
 | `AGENT_PARALLEL` | 并行题数（平台上限 3） | 1 |
 | `AGENT_COCKPIT_ROUTES` | 驾驶舱路线数 | 2 |
 | `AGENT_ESCALATE_MODEL` | recovery/路线一升级模型 | 落回链 |
+| `AGENT_SCOPE` / `PENTEST_SCOPE` | 授权范围（逗号分隔：域名 / `*.d` / CIDR / `host:port`） | 平台版不限；渗透版由靶机地址推 |
 
 全量清单见 `.env.example` 与 `src/config.py`。
 
@@ -114,12 +117,14 @@ src/
   tools.py        工具执行器（http/shell/tcp/nmap/sqlmap 等 11 工具，session 隔离）
   steps.py        步骤白话解：工具调用 -> 一句人话（确定性映射，零 token）
   plain.py        人话层：工具原始输出 -> 四档结论表（要紧/要处理/留意/没问题）
+  findings.py     findings 模型：档位/类别/位置/证据/修复建议 + 去重 + 复核标记
+  scope.py        授权范围闸门：规则解析 + 逐跳放行判定 + 出圈审计
   guard.py        防呆层：地址规整 + 预算换算 + 报告「范围与方法」自述
   crypto.py       确定性解密管线
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            244 项
+tests/            301 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
@@ -217,6 +222,40 @@ $ python3 src/pentest.py 'localhost:8080' -b 2 -s 4
    外加本轮计数：工具调用次数 / 命中 / **命令失败次数** / 步骤流水条数。
    失败次数单独拎出来，因为它是「到底打动了多少」唯一的硬指标——0 条
    多半是网络或端口不通，而不是目标干净。
+
+### 授权范围闸门与 findings 模型
+
+渗透报告要能交出去，缺两样东西：**凭什么说这一枪是打授权的靶**，以及
+**凭什么说这条是洞**。现在两样都在代码里钉住了。
+
+**授权范围**（`src/scope.py`）：规则支持 `example.com`（含子域）、`*.example.com`
+（不含裸域）、`10.0.0.0/24`（有交集即放行）、`host:port`、`*`/空（不限，且
+`describe()` 会明说「没设范围」而不是假装设了）。三个出网口逐跳过闸——
+`http` 的 302 是逐跳查的（默认 `follow_redirects` 一条就能飘出圈），`shell`
+里认出的主机与 CIDR 也挡，`tcp` 连之前先问：
+
+```
+| 档位 | 类别 | 位置 | 凭什么 | 怎么修 |
+| 要紧 | rce   | /upload | uid=0(root) | 上传目录去掉执行位 |
+| 要处理 | idor | /api/order/123 | 换个 id 看到别人的单 | — |
+
+--- 授权范围 ---
+**授权范围**：10.0.0.5（由靶机地址推出）
+**出圈尝试**：1 次（`cdn.example.net`）——都被挡在圈外，没打出去
+```
+
+出圈不报错、不中断，只挡下并计数：报告里那句「出圈 N 次」是审计指标——
+圈外资源被引用过多少次，读者一眼能看见。规则解析认不出来的条目丢进
+`skipped` 明说，不静默当范围。`tests/test_scope.py` 30 项钉住三个出网口。
+
+**findings 模型**（`src/findings.py`）：`report_flag(code, flag)` 扩成
+`report_flag(code, flag, {kind, severity, where, evidence, fix})`——模型填不出
+就退回一轮复核，报告里那条显示「缺什么」而不是空着。去重键是
+`(位置, 类别, 载荷)`：同一处洞换写法并成一条并回填缺字段，不同参数仍是两条。
+模型自报的档位与人话层对证据独立判出的档位**差 ≥2 档**才标「要复核」（一档
+之差是噪音）——这是误报率的抓手。平台版 15 处 `on_report_flag` 一行没改：
+`on_finding` 与 `on_report_flag` 分开接线，老入口继续吃 `texts`。
+`tests/test_findings.py` 24 项。
 
 ## 开发账本
 

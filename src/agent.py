@@ -204,10 +204,31 @@ TOOL_SCHEMAS = [
             "name": "report_flag",
             "description": ("Submit a CANDIDATE flag for the current challenge. The platform judges it; "
                             "you get the verdict back (correct/awarded, or wrong/duplicate). "
-                            "Only report flags you actually obtained from the target — never guess."),
+                            "Only report flags you actually obtained from the target — never guess.\n"
+                            "The extra fields turn a bare flag into a deliverable finding, so fill them "
+                            "when you can — an empty one still counts, a vague one costs a review round:\n"
+                            "  kind      what it is, short slug: sqli / xss / rce / idor / auth-bypass / "
+                            "info-disclosure / privesc / cred-exposure / misc\n"
+                            "  severity  critical / high / medium / low / info — judge it from the impact "
+                            "you actually demonstrated, not from how impressive the payload looked\n"
+                            "  where     where it lives: the URL or endpoint, the parameter name, the file "
+                            "path, or host:port\n"
+                            "  evidence  the request or command that proves it, plus the decisive part of "
+                            "the response (a few lines, not the whole page)\n"
+                            "  fix       the concrete remedy — not \"sanitise input\" but which layer, "
+                            "which parameter, what to change"),
             "parameters": {
                 "type": "object",
-                "properties": {"flag": {"type": "string"}},
+                "properties": {
+                    "flag": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "severity": {"type": "string",
+                                 "enum": ["critical", "high", "medium",
+                                          "low", "info"]},
+                    "where": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "fix": {"type": "string"},
+                },
                 "required": ["flag"],
             },
         },
@@ -917,7 +938,17 @@ class Solver:
             flag = str(args.get("flag", "")).strip()
             if not flag:
                 return "empty flag"
-            verdict = ex.on_report_flag(self.code, flag) if ex.on_report_flag else {"error": "not wired"}
+            # findings 模型：接了 on_finding 就把可选字段一起交上去（渗透版）；
+            # 没接就走老两参回调（平台版），字段照旧被忽略。
+            if ex.on_finding:
+                meta = {k: args.get(k) for k in ("kind", "severity", "where",
+                                                 "evidence", "fix")
+                        if str(args.get(k) or "").strip()}
+                verdict = ex.on_finding(self.code, flag, meta)
+            elif ex.on_report_flag:
+                verdict = ex.on_report_flag(self.code, flag)
+            else:
+                verdict = {"error": "not wired"}
             # 专家 review（三轮）：三态分明，别把"已计过分"和"演练"记成判错。
             #   correct   -> 真收下；
             #   duplicate -> 平台已计过分（并行路线/重复提交）：视同收下，

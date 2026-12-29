@@ -244,11 +244,18 @@ def _mini_yaml_cves(text: str) -> list:
 
 class ToolExecutor:
     def __init__(self, workdir: str, state_dir: str, on_report_flag=None,
-                 shell_bin: str | None = None):
+                 shell_bin: str | None = None, scope=None, on_finding=None):
         self.workdir = workdir
         self.state_dir = state_dir
         self.shell_bin = shell_bin or os.environ.get("TSEC_SHELL", "bash")
         self.on_report_flag = on_report_flag   # callable(code, flag) -> dict
+        # --- 授权范围闸门（专家 review：闸门要落在工具层，不能只靠提示词）---
+        # scope 为 None 时完全不拦（平台版默认：平台每题只给一个 IP，
+        # 五十题的并集当范围没有意义）。渗透版从靶机地址推出范围。
+        self.scope = scope
+        # findings 模型：callable(code, flag, meta) -> dict。与 on_report_flag
+        # 分开，是为了平台版那十五处 `lambda code, flag: ...` 一行都不用改。
+        self.on_finding = on_finding
         # --- session 隔离（并行 worker 的地基）---
         # 每个 solver 一个 session（= 题目 unique_code，默认 "" 为兼容路径）。
         # cwd 持久化、前台进程追踪、后台任务归属全部按键隔离：
@@ -377,6 +384,13 @@ class ToolExecutor:
                                     "your knowledge base must survive; delete "
                                     "inside your workdir instead")
 
+        # 授权范围闸门：出网的命令在跑之前就挡下（不是跑完才发现打错地方）。
+        # 与上面的破坏性守卫同一套办法——硬挡 + 说清理由，而不是问一句
+        # "确定吗"：普通人不会去点确认，问了等于没问。
+        gate = self._shell_gate(command)
+        if gate:
+            return f"refused: {gate}"
+
         if background:
             with self._bg_lock:
                 self._bg_seq += 1
@@ -468,6 +482,10 @@ class ToolExecutor:
         if not re.match(r"^https?://", url):
             url = "http://" + url
         method = (method or "GET").upper()
+        # 范围闸门第一跳：请求之前先查，别等 302 把人带出去才发现
+        gate = self._gate(url, "http")
+        if gate:
+            return f"refused: {gate}"
         hdrs = {"User-Agent": "Mozilla/5.0 (compatible; qingqiuzi/0.2)"}
         if headers:
             hdrs.update({str(k): str(v) for k, v in headers.items()})
@@ -478,6 +496,18 @@ class ToolExecutor:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers_, newurl):
                 return None
+
+        # 范围闸门第二跳：重定向逐跳查。出圈就停在圈外第一跳，并把"它想
+        # 飘去哪"记下来——光挡不说是防呆的半成品，模型下回还会再飘一次。
+        redirect_stop: list = []
+
+        class ScopedRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers_, newurl):
+                if self.scope is not None and not self.scope.matches(newurl):
+                    redirect_stop.append(newurl)
+                    return None
+                return super().redirect_request(req, fp, code, msg,
+                                                headers_, newurl)
 
         # cookie 会话：按 (session, 靶机 host) 键控——登录态跨调用保持
         # （web 题会话链），但跨题不串味：平台 IP 只在 start/close 之间有效、
@@ -492,6 +522,9 @@ class ToolExecutor:
         handlers = [urllib.request.HTTPCookieProcessor(jar)]
         if not follow_redirects:
             handlers.append(NoRedirect())
+        else:
+            ScopedRedirect.scope = self.scope
+            handlers.append(ScopedRedirect())
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         t0 = time.time()
@@ -514,6 +547,12 @@ class ToolExecutor:
         result = (f"status={status} time={elapsed:.2f}s url={final_url}\n"
                   f"--- headers ---\n{json.dumps(resp_headers, ensure_ascii=False)}\n"
                   f"--- body ({len(raw)} bytes) ---\n{_truncate(text, 16000)}")
+        if redirect_stop:
+            where = redirect_stop[0]
+            self._gate(where, "http-redirect")
+            result += (f"\n\n[scope] 302 想把请求带到 `{where}` ——"
+                       f"不在授权范围，停在圈外第一跳。"
+                       f"要跟着走过去就把它加进范围。")
         return result
 
     # ------------------------------------------------------------------- tcp
@@ -529,6 +568,9 @@ class ToolExecutor:
         import socket as _socket
         if not host:
             return "(missing host)"
+        gate = self._gate(host, "tcp")
+        if gate:
+            return f"refused: {gate}"
         try:
             port = int(port)
         except (TypeError, ValueError):
@@ -904,15 +946,64 @@ class ToolExecutor:
             lines.append(f"[{c['score']:.2f}{mark}] {c['recipe']}{keypart} -> {pt}")
         return "\n".join(lines)
 
-    def report_flag(self, unique_code: str, flag: str) -> str:
-        """Hand a candidate flag to the driver; platform verdict comes back."""
-        if not self.on_report_flag:
+    def report_flag(self, unique_code: str, flag: str, meta: dict = None) -> str:
+        """Hand a candidate flag to the driver; platform verdict comes back.
+
+        `meta` 是 findings 模型的可选字段（kind/severity/where/evidence/fix）。
+        接了 `on_finding` 就走它（渗透版）；否则走老两参回调（平台版，
+        十五处 `lambda code, flag: ...` 一行都不用改）。
+        """
+        cb = self.on_finding or self.on_report_flag
+        if not cb:
             return "report_flag is not wired in this context"
         try:
-            verdict = self.on_report_flag(unique_code, flag)
+            if self.on_finding:
+                verdict = cb(unique_code, flag, meta or {})
+            else:
+                verdict = cb(unique_code, flag)
             return json.dumps(verdict, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             return f"submit error: {e}"
+
+    # ------------------------------------------------------------ scope gate
+    def _gate(self, host: str, what: str = "") -> str:
+        """出网闸门：host 在授权范围外就返回人话拒绝理由（"" = 放行）。
+
+        挡下不抛、不中断：模型看得到理由，能换向量。每次挡下记一笔账
+        （`scope.escapes`），报告里的"出圈 N 次"就是它——产品化之后这是
+        最有说服力的一条审计指标：范围到底有没有边界。
+        """
+        sc = self.scope
+        if sc is None:
+            return ""
+        try:
+            ok, reason = sc.check(host)
+        except Exception:                                   # noqa: BLE001
+            return ""
+        if ok:
+            return ""
+        sc.note_escape(host, what)
+        return reason
+
+    def _shell_gate(self, command: str) -> str:
+        """shell 版的闸门：整条命令里有任何一个圈外主机就挡下整条。"""
+        sc = self.scope
+        if sc is None:
+            return ""
+        try:
+            import scope as _scope
+            for cidr in _scope.cidrs_in(command):
+                if not sc.cidr_ok(cidr):
+                    sc.note_escape(cidr, "shell")
+                    return (f"`{cidr}` 整段都在授权范围外（范围：{sc.short()}）"
+                            "——收窄到圈内地址，或把它加进范围")
+            for host in _scope.hosts_in(command):
+                reason = self._gate(host, "shell")
+                if reason:
+                    return reason
+        except Exception:                                   # noqa: BLE001
+            return ""
+        return ""
 
     # ------------------------------------------------------------------ misc
     def _reap_loop(self) -> None:

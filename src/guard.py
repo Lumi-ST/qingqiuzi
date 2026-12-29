@@ -180,12 +180,21 @@ def budget_note(minutes: float = 0.0, steps: int = 0) -> list:
 
 
 def method_section(target: Target, goals: str, budget_min: float,
-                   steps: int, findings: list, notes: list) -> list:
+                   steps: int, findings: list, notes: list,
+                   scope=None) -> list:
     """报告的「范围与方法」：回答"凭什么这么说"。"""
     try:
         lines = ["## 范围与方法", ""]
         lines.append(f"- **打的对象**：{describe_target(target)}")
         lines.append(f"- **委托**：{(goals or '').strip() or '体检（默认）'}")
+        # 授权范围：闸门在工具层（见 scope.py），报告里要看得见边界在哪。
+        # 「出圈 N 次」是产品化后最有说服力的一条审计指标。
+        if scope is not None:
+            try:
+                for h in scope.lines():
+                    lines.append(f"- {h}")
+            except Exception:                                   # noqa: BLE001
+                pass
         try:
             m = float(budget_min or 0)
             budget_txt = (f"{m:g} 分钟" if m > 0 else "配置默认值")

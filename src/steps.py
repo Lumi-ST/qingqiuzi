@@ -124,7 +124,22 @@ def _detail(name: str, args: dict) -> str:
         return f"指纹 {_clip(text, 50)}" if text else ""
     if name == "report_flag":
         flag = str(args.get("flag", "")).strip()
-        return _clip(flag, 50) if flag else "（空旗）"
+        if not flag:
+            return "（空旗）"
+        # findings 模型：报了什么类别、判了什么档、在哪——扫日志的人
+        # 不用翻到报告里就知道这条发现值不值得看。
+        bits: list = []
+        kind = str(args.get("kind") or "").strip()
+        sev = str(args.get("severity") or "").strip()
+        where = str(args.get("where") or "").strip()
+        if kind:
+            bits.append(kind)
+        if sev:
+            bits.append(f"判{sev}")
+        if where:
+            bits.append(_clip(where, 40))
+        head = f"（{'，'.join(bits)}）" if bits else ""
+        return f"{head}{_clip(flag, 50)}"
     if name == "bg_tail":
         job = str(args.get("job_id", "")).strip()
         return f"作业 {_clip(job, 24)}" if job else ""

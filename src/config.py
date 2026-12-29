@@ -136,6 +136,10 @@ class Config:
                                       # 0/1 = 旧版单发 recovery，≥2 = 委派 fan-out，上限 3）
     smoke: bool = False               # list challenges and exit
     dry_run: bool = False             # no submits
+    # --- 授权范围（专家 review：闸门要落在工具层）---
+    # 空 = 不限。渗透版没设时会从靶机地址推出范围（见 scope.from_target）；
+    # 平台版保持不限——五十题的并集当范围没有意义。
+    scope_specs: list = field(default_factory=list)
     # --- Provenance (diagnostics) ---
     env_file: str = ""                # .env file that contributed config
 
@@ -189,6 +193,9 @@ class Config:
             escalate_on_hard=_env("AGENT_ESCALATE_ON_HARD", "1").lower()
             not in ("0", "false", "no"),
             cockpit_routes=_env_int("AGENT_COCKPIT_ROUTES", 2),
+            scope_specs=[s.strip() for s in
+                         (_env("AGENT_SCOPE") or _env("PENTEST_SCOPE")).split(",")
+                         if s.strip()],
             smoke=_env("AGENT_SMOKE", "").lower() in ("1", "true", "yes"),
             dry_run=_env("AGENT_DRY_RUN", "").lower() in ("1", "true", "yes"),
         )
