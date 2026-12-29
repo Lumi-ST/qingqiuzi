@@ -782,7 +782,10 @@ argv 形状交进来，命令由本层拼。
 
 ### 探针验真：五处"想当然"被真机打脸
 
-镜像里的 CLI 逐个真跑过（`docs/tool-reference.md` 有完整 cheat sheet），
+镜像里的 CLI 逐个真跑过（`docs/tool-reference.md` 与
+`docs/tsec-agent-image-reference.md` 有完整 cheat sheet，后者是第二个
+探针 agent 的独立复验——两份对照还抓出一处矛盾：hashcat `--force`
+在 PoCL CPU 上到底要不要，结论是带上它两种情况都对），
 对照之下改了五处——全是**跑起来了但解析出空的**那一类：
 
 | 工具 | 想当然 | 验真 |

@@ -903,8 +903,9 @@ class ToolExtras:
         """hashcat 单模式爆破，回破出来的明文（"" = 没破出来）。
 
         与 _john_crack 同一套判据：结果靠事后的 `--show` 认，不靠返回值。
-        探针验真：镜像里的 hashcat 6.2.6 走 PoCL，纯 CPU 盒子也能跑，
-        **不需要 --force**；top10k 字典破 MD5 不到一秒。
+        探针验真：镜像里的 hashcat 6.2.6 走 PoCL，纯 CPU 盒子也能跑；
+        `--force` 两份报告说法不一（一份免、一份必须），带上它都成立。
+        top10k 字典破 MD5 热跑不到一秒（冷启动 ~25s 是设备初始化）。
         """
         import tempfile
         try:
@@ -914,7 +915,10 @@ class ToolExtras:
         except OSError:
             return ""
         try:
-            self._ext_run(["hashcat", "-m", str(mode), "-a", "0",
+            # `--force`：两份探针报告在这条上打架（一份说 PoCL 不用、
+            # 一份实证必须），都兜住——带上它两种情况都对，只是少一句
+            # 设备警告。冷启动 ~25s（PoCL 设备初始化）算在 timeout 里。
+            self._ext_run(["hashcat", "-m", str(mode), "-a", "0", "--force",
                            path, wordlist],
                           timeout=timeout, session=session, gate=False)
             res = self._ext_run(["hashcat", "-m", str(mode), "--show", path],
