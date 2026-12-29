@@ -12,10 +12,11 @@
 - **确定性攻击面**——crypto 解密管线（配方链 + 回放验证）+ 88 条 CVE 指纹直达，零 LLM 成本
 - **破甲教条**——拒答形状探测 + 专门 nudge，"靶场吞噬一切"
 - **三账本记忆**——ASSETS / FACTS / TRIED，解出题经验归档跨题注入
+- **预算与调度**——首轮快扫全部题、高分题优先排队、无新线索早停、已落旗题预算加倍
 - **步骤白话流**——每一步配一句人话（确定性映射，零 token、每步必有）：运行日志 / `events.jsonl` / 报表页时间线 / 渗透报告四处同源
 - **单文件报表页**——`tools/run_report.py`：汇总卡片 / 得分曲线 / 逐题契约 / 事件时间线，零依赖离线可开
 - **纯 Python 标准库**——零第三方依赖；456MB 镜像开机即解题
-- **205 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
+- **217 项测试**——unittest，Windows + Ubuntu 双端绿，CI 自动回归
 
 ## Quick start
 
@@ -114,7 +115,7 @@ src/
   bench_client.py 平台 HTTP 客户端
   knowledge/      攻击教范 + playbook（base/flaghunt/privesc/pivot/cve/web…）
 kb/               1293 文件技能库（GTFOBins/payloads/技能包/索引）
-tests/            205 项
+tests/            217 项
 tools/            run_report.py 报表页 + events CSV 挖掘
 docker/           Dockerfile（两镜像共用）+ entrypoint.sh / entrypoint-pentest.sh
 ```
@@ -126,6 +127,21 @@ python3 tools/run_report.py --state /work/.state --out /work/run_report.html
 ```
 
 读 `results.json` / `events.jsonl` / `summary.json`，出单文件 HTML：汇总卡片、得分曲线、逐题卡片（含路线契约）、事件时间线（分组过滤）。镜像内也带（`/opt/agent/tools/`）。
+
+### 预算与调度（run 81271 复盘）
+
+实盘一次 20.12/100 的复盘结论：**50 题 × 20min 下限 ÷ 3 并发要 5.5 小时才
+扫完一遍，后 2.5 小时零产出**。所以把"均分预算"改成四件事：
+
+| 机制 | 做法 | 对应 env |
+|---|---|---|
+| 首轮快扫 | 每轮先用 5~10min 把**所有**题过一遍，保证没有题没被碰过 | `AGENT_FIRST_PASS_MIN/MAX` |
+| 高分优先 | 深挖阶段按 `total_score` 降序排队（同分再按难度/题号），而不是 easy 优先 | — |
+| 无新线索早停 | 连续 24 步没有新的 flag 形状候选也没收旗 = 原地打转，提前结束把槽位让给下一题 | `AGENT_NO_INFO_EXIT_STEPS` |
+| partial 加倍 | 已收部分旗的题，后续轮次预算下限 ×1.5——离收齐最近的题优先吃预算 | `AGENT_PARTIAL_RECOVERY_EXTRA` / `AGENT_PARTIAL_BUDGET_MULT` |
+
+零旗题的尝试上限单独收紧（`AGENT_MAX_ATTEMPTS_ZERO`，默认 3）：一道题打三次
+零产出就不再占坑。`tests/test_scheduling.py` 12 项钉住这四条。
 
 ### 步骤白话流
 

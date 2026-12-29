@@ -439,7 +439,7 @@ class MultiPassSweep(unittest.TestCase):
                 "AGENT_PER_CHALLENGE_MIN", "AGENT_PER_CHALLENGE_MAX",
                 "AGENT_MAX_STEPS", "AGENT_ADAPTIVE_HINT",
                 "AGENT_LLM_PREFLIGHT", "AGENT_ESCALATE_MODEL",
-                "AGENT_MAX_PASSES"]
+                "AGENT_MAX_PASSES", "AGENT_MAX_ATTEMPTS_ZERO"]
 
     def setUp(self):
         self.work, self.state = _tmpdirs()
@@ -455,6 +455,8 @@ class MultiPassSweep(unittest.TestCase):
             "AGENT_MAX_STEPS": "4",
             "AGENT_ADAPTIVE_HINT": "0",        # 聚焦多轮本身
             "AGENT_LLM_PREFLIGHT": "0",        # 预检会扰动 conv 计数
+            # 本用例测的是多轮扫尾机器本身，不是零旗降级上限
+            "AGENT_MAX_ATTEMPTS_ZERO": "6",
         })
 
     def tearDown(self):

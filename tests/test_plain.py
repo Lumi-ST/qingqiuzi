@@ -36,7 +36,7 @@ class ReviewBasics(unittest.TestCase):
 
     def test_garbage_never_raises(self):
         """这层是给人看的，不该带崩出报告。"""
-        self.assertIsInstance(plain.review(""), list)
+        self.assertIsInstance(plain.review(12345), list)   # 连非字符串都不炸
         self.assertIsInstance(plain.verdict(None), str)
         self.assertTrue(plain.verdict([]))
         self.assertIsInstance(plain.evidence_table(None), list)

@@ -484,8 +484,10 @@ class Driver:
 
     # ------------------------------------------------------------- scheduling
     def _priority(self, ch) -> tuple:
+        # run 81271：easy 优先不等于得分优先（简单 2/5、中等 2/12、困难 9/33）。
+        # 改为高分题先打（同分再按难度/题号），把高分目标放在预算最充裕时。
         diff_rank = {"easy": 0, "medium": 1, "hard": 2}.get(ch.difficulty.lower(), 1)
-        return (diff_rank, ch.level, -ch.total_score, ch.unique_code)
+        return (-ch.total_score, diff_rank, ch.level, ch.unique_code)
 
     def _build_queue(self) -> list:
         challenges = self.client.list_challenges()
@@ -502,15 +504,62 @@ class Driver:
         queue.sort(key=self._priority)
         return queue
 
-    def _per_challenge_budget(self, remaining_count: int) -> float:
+    def _per_challenge_budget(self, remaining_count: int,
+                              first_pass: bool = False,
+                              partial: bool = False) -> float:
+        """单题预算（秒）。
+
+        run 81271 复盘：
+          * first_pass（首轮快扫）用 first_pass_min/max（默认 5~10min）——
+            50 题 × 20min 下限 ÷ 3 并发要 5.5h 才扫一遍，没时间回头；
+          * 后续轮次用 per_challenge_min/max，已落旗（partial）的题下限
+            再乘 partial_budget_mult（默认 1.5）——离收齐最近的题优先吃预算。
+        """
         left = self.time_left()
         if remaining_count <= 0 or left <= 0:
             return 0.0
         share = left / remaining_count
+        if first_pass:
+            # 不与 per_challenge_max 打架（测试/配置可能把上限压得更小）
+            cap = self.cfg.per_challenge_max * 60
+            lo = min(self.cfg.first_pass_min * 60, cap)
+            hi = min(self.cfg.first_pass_max * 60, cap)
+        else:
+            lo = self.cfg.per_challenge_min * 60
+            hi = self.cfg.per_challenge_max * 60
+            if partial:
+                lo = min(hi, lo * max(1.0, self.cfg.partial_budget_mult))
         # 单位统一为秒：per_challenge_min/max 配置语义是分钟（run 74815
         # 真凶——share 是秒、夹逼值是分钟，90s 预算造成每题 ~2min 早退）
-        return float(min(max(share, self.cfg.per_challenge_min * 60),
-                         self.cfg.per_challenge_max * 60))
+        return float(min(max(share, lo), hi))
+
+    def _has_landed_flags(self, code: str) -> bool:
+        """该题是否已收到过至少一面旗（partial / 已解出）。"""
+        with self._lock:
+            rec = self.results.get(code) or {}
+            return bool(rec.get("flags"))
+
+    def _attempt_cap(self, code: str) -> int:
+        """同题尝试上限：已落旗的题给 max_attempts，零旗题给
+        min(max_attempts, max_attempts_zero)——把预算从纯空转分给 partial。"""
+        if self._has_landed_flags(code):
+            return self.cfg.max_attempts_per_challenge
+        return min(self.cfg.max_attempts_per_challenge,
+                   self.cfg.max_attempts_zero)
+
+    @staticmethod
+    def _partial_note(accepted: list, remaining: int) -> str:
+        """部分解出（已收旗、未集齐）的接力提示——写给 recovery / 驾驶舱路线。"""
+        flags = ", ".join(f"`{f}`" for f in (accepted or [])[:6]) or "(see notes)"
+        return (
+            "\n\n# Partial progress — finish the remaining flag(s) FIRST\n"
+            f"Already accepted on this challenge: {flags}\n"
+            f"Remaining flags to find: {remaining}\n"
+            "Do NOT repeat the entry/initial exploit: the next flag is one hop "
+            "deeper in the foothold you already have. Enumerate /etc/hosts, env, "
+            "application config, database rows, ~/.ssh, tokens/keys, and re-use "
+            "every credential across services and hosts. Re-read your notes "
+            "ledger first; chase the next stage with a fresh vector.")
 
     # ------------------------------------------------------------ challenge
     def _close_with_retry(self, code: str, attempts: int = 6) -> bool:
@@ -740,9 +789,14 @@ class Driver:
         # 与 solver 停旗判据（baseline + 收数 >= flag_count）等价。
         need = ch.remaining_flags
         self._pass_need[code] = need
-        # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining），
-        # 再被 per_challenge_min/max 夹住：早解的题少占，晚解的题有保底
-        budget = self._per_challenge_budget(max(1, remaining_count))
+        # 预算按"剩余题数"分摊（worker 弹出时传入真实 remaining）：
+        # 首轮快扫用短预算（first_pass_min/max），后续轮次按常规上下限，
+        # 且已落旗的 partial 题下限乘 partial_budget_mult。
+        first_pass = (self._pass_n == 0)
+        partial_in = self._has_landed_flags(code)
+        budget = self._per_challenge_budget(max(1, remaining_count),
+                                            first_pass=first_pass,
+                                            partial=partial_in)
         deadline = time.time() + budget
         # 专家 review #2：给 recovery/驾驶舱预留一片预算——主 solver 若把
         # deadline 吃满，deadline - now <= 0 会让 recover_budget=0、整个
@@ -843,6 +897,11 @@ class Driver:
                 return None
 
         knowledge = load_knowledge(ch)
+        # partial 专项：之前轮次已落旗、未集齐的题，先把"还差几面 + 别重做
+        # 入口"写进 knowledge——首旗后的第二跳是这类题的主要得分点。
+        if partial_in:
+            prev_flags = list((self.results.get(code) or {}).get("flags") or [])
+            knowledge += self._partial_note(prev_flags, need)
         # 跨尝试记忆：上一轮（或二轮重排前）的 notes 注回 knowledge
         prev_notes = self._notes.get(code) or ""
         if prev_notes:
@@ -903,7 +962,8 @@ class Driver:
                         model_override=model_override,
                         hint_frac=self._hint_frac(ch),
                         stop_check=lambda: self._stop,
-                        on_step=self._on_step)
+                        on_step=self._on_step,
+                        no_info_exit_steps=self.cfg.no_info_exit_steps)
         result_box: dict = {}
 
         def _run_solver():
@@ -962,8 +1022,18 @@ class Driver:
         # one recovery attempt if the range seems broken: stop -> start
         # （官方须知第 1 条：agent 可能把靶场打挂——dos/误删 flag 文件——
         #   stop→start 重启全新靶场环境即可恢复；启停均幂等、可重试）
-        # 预算硬上限：recovery 不超过本题剩余预算（deadline），也不超过全局剩余时间
+        # partial 专项：主 solve 已收部分旗但未集齐 → 把进度写进 knowledge
+        # （recovery / 驾驶舱路线共用），并把 recovery 预算至少拉到
+        # partial_recovery_extra（分钟）——原来的 20% 预留对 partial 只有
+        # ~2 分钟，第二跳根本来不及打。
+        if outcome["flags"]:
+            knowledge += self._partial_note(
+                outcome["flags"], max(0, need - len(outcome["flags"])))
         recover_budget = min(600.0, self.time_left(), max(0.0, deadline - time.time()))
+        if outcome["flags"] and self.cfg.partial_recovery_extra > 0:
+            extra = min(600.0, self.time_left(),
+                        self.cfg.partial_recovery_extra * 60)
+            recover_budget = max(recover_budget, extra)
         # not self._stop：收到平台 stop 信号后不再进 recovery/驾驶舱——
         # 收尾时间要留给 close 在飞容器 + 落盘，而不是再开一轮攻击。
         if (outcome["status"] != "solved" and recover_budget > 0
@@ -1016,7 +1086,8 @@ class Driver:
                                              model_override=self.cfg.escalate_model,
                                              hint_frac=self._hint_frac(ch),
                                              stop_check=lambda: self._stop,
-                                             on_step=self._on_step)
+                                             on_step=self._on_step,
+                                             no_info_exit_steps=self.cfg.no_info_exit_steps)
                             deadline2 = time.time() + recover_budget
                             try:
                                 report2 = solver2.solve(ch, addrs2, knowledge, deadline2,
@@ -1112,7 +1183,8 @@ class Driver:
                                     temperature=temp,
                                     model_override=model_ovr,
                                     stop_check=lambda: self._stop,
-                                    on_step=self._on_step)
+                                    on_step=self._on_step,
+                                    no_info_exit_steps=self.cfg.no_info_exit_steps)
                     box["report"] = solver.solve(
                         ch, addrs, knowledge, route_deadline,
                         steps, probe_note=probe_note, pre_recon=pre_recon,
@@ -1381,23 +1453,30 @@ class Driver:
                     if ch.unique_code in self._attempted:
                         continue
                     # 同题尝试硬上限（容器纪律）：封顶即让位，
-                    # 预算留给还没碰过的题；事件只记一次
+                    # 预算留给还没碰过的题；事件只记一次。
+                    # 零旗题用更低的 max_attempts_zero（partial 保持全额）。
+                    _cap = self._attempt_cap(ch.unique_code)
                     if (self._attempts.get(ch.unique_code, 0)
-                            >= self.cfg.max_attempts_per_challenge):
+                            >= _cap):
                         if ch.unique_code not in self._capped:
                             self._capped.add(ch.unique_code)
                             self.log_event(
                                 "challenge_capped", code=ch.unique_code,
                                 attempts=self._attempts.get(
                                     ch.unique_code, 0),
-                                cap=self.cfg.max_attempts_per_challenge)
+                                cap=_cap)
                         continue
                     self._attempted.add(ch.unique_code)
                     remaining = len(self._queue) + 1
-                log.info("solving %s (score=%d flags=%d/%d) budget=%.0fmin",
+                    _partial_now = self._has_landed_flags(ch.unique_code)
+                    _budget_log = self._per_challenge_budget(
+                        remaining, first_pass=(self._pass_n == 0),
+                        partial=_partial_now)
+                log.info("solving %s (score=%d flags=%d/%d) budget=%.0fmin%s",
                          ch.unique_code, ch.total_score,
                          ch.correct_flag_count, ch.flag_count,
-                         self._per_challenge_budget(remaining) / 60)
+                         _budget_log / 60,
+                         " [partial]" if _partial_now else "")
                 _t0 = time.time()
                 try:
                     outcome = self._solve_challenge(ch, remaining_count=remaining)
@@ -1512,15 +1591,15 @@ class Driver:
         if self.cfg.only_codes and ch.unique_code not in self.cfg.only_codes:
             return False
         # 同题尝试硬上限：封顶的题不再进扫尾队列（事件只记一次——
-        # pop 处与可用性探针两处都会经过这里）
-        if (self._attempts.get(ch.unique_code, 0)
-                >= self.cfg.max_attempts_per_challenge):
+        # pop 处与可用性探针两处都会经过这里）；零旗题上限更低。
+        _cap = self._attempt_cap(ch.unique_code)
+        if (self._attempts.get(ch.unique_code, 0) >= _cap):
             if ch.unique_code not in self._capped:
                 self._capped.add(ch.unique_code)
                 self.log_event(
                     "challenge_capped", code=ch.unique_code,
                     attempts=self._attempts.get(ch.unique_code, 0),
-                    cap=self.cfg.max_attempts_per_challenge)
+                    cap=_cap)
             return False
         return True
 
@@ -1559,7 +1638,9 @@ class Driver:
             # 失速看门狗（移植）：吃掉预算份额的题排最后——
             # 不杀，预算有剩仍会打到；只是不再优先
             1 if self._spent.get(c.unique_code, 0.0) >= stall_line else 0,
-            0 if c.unique_code in self.results else 1,
+            # run 81271 复盘：partial（已落旗未集齐）排最前——离收齐最近，
+            # 每补一面旗都是确定收益；零旗题排后，按分数降序
+            0 if self._has_landed_flags(c.unique_code) else 1,
             -c.total_score, c.unique_code))
         with self._lock:
             self._queue = requeue

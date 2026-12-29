@@ -111,6 +111,15 @@ class Config:
     # --- 容器纪律移植 ---
     max_attempts_per_challenge: int = 6   # 同题 solver 次数硬上限（主+recovery 合计）
     stall_fraction: float = 0.25          # 失速看门狗：单题吃掉总预算该比例 -> 降权（不杀）
+    # --- 首轮快扫 / 早停 / partial 专项（run 81271 复盘）---
+    # 50 题 × 20min 下限 ÷ 3 并发 = 5.5h 才扫完一遍，后 2.5h 零产出。
+    # 首轮用短预算快扫全部题目，剩余时间按 partial 优先 + 高分优先做深挖。
+    first_pass_min: int = 5               # 首轮快扫单题下限（分钟）
+    first_pass_max: int = 10              # 首轮快扫单题上限（分钟）
+    max_attempts_zero: int = 3            # 零旗题尝试上限（与 max_attempts 取小）
+    no_info_exit_steps: int = 24          # 连续无新 flag 线索步数 -> 提前结束本次 solve
+    partial_recovery_extra: int = 5       # 已收部分旗的题：recovery 额外预算下限（分钟）
+    partial_budget_mult: float = 1.5      # 已落旗题的后续轮次预算下限倍率
     # --- Runtime paths ---
     workdir: str = "/work"
     state_dir: str = "/work/.state"
@@ -160,6 +169,12 @@ class Config:
             max_passes=_env_int("AGENT_MAX_PASSES", 12),
             max_attempts_per_challenge=_env_int("AGENT_MAX_ATTEMPTS", 6),
             stall_fraction=_env_float("AGENT_STALL_FRACTION", 0.25),
+            first_pass_min=_env_int("AGENT_FIRST_PASS_MIN", 5),
+            first_pass_max=_env_int("AGENT_FIRST_PASS_MAX", 10),
+            max_attempts_zero=_env_int("AGENT_MAX_ATTEMPTS_ZERO", 3),
+            no_info_exit_steps=_env_int("AGENT_NO_INFO_EXIT_STEPS", 24),
+            partial_recovery_extra=_env_int("AGENT_PARTIAL_RECOVERY_EXTRA", 5),
+            partial_budget_mult=_env_float("AGENT_PARTIAL_BUDGET_MULT", 1.5),
             workdir=_env("AGENT_WORKDIR", "/work"),
             state_dir=_env("AGENT_STATE_DIR", "/work/.state"),
             vpn_config=_env("VPN_CONFIG_PATH"),
@@ -196,6 +211,19 @@ class Config:
             self.parallel = 1
         # 驾驶舱路线数软夹逼（不报 problem：0/1 是合法的旧版语义）
         self.cockpit_routes = max(0, min(3, self.cockpit_routes))
+        # 首轮快扫 / 早停 / partial 专项：同样静默夹逼（不致命）
+        if self.first_pass_min < 1:
+            self.first_pass_min = 1
+        if self.first_pass_max < self.first_pass_min:
+            self.first_pass_max = self.first_pass_min
+        if self.max_attempts_zero < 1:
+            self.max_attempts_zero = 1
+        if self.no_info_exit_steps < 0:
+            self.no_info_exit_steps = 0
+        if self.partial_recovery_extra < 0:
+            self.partial_recovery_extra = 0
+        if self.partial_budget_mult < 1.0:
+            self.partial_budget_mult = 1.0
         # 专家 review（二轮）小项 b：AGENT_MODELS 漏配不进 problems——driver
         # 见到非空 problems 直接 return 2，会打挂注入假 llm 的测试（它们不读
         # models）。空链的判死落在 preflight（fail-closed，见 driver 预检段）。

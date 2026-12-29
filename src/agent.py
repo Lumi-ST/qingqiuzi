@@ -256,7 +256,8 @@ class Solver:
     def __init__(self, llm, executor, code: str, logger=None,
                  abandon_event=None, hint_provider=None, temperature: float = 0.2,
                  model_override: str = "", stop_check=None,
-                 hint_frac: float = 0.4, on_step=None):
+                 hint_frac: float = 0.4, on_step=None,
+                 no_info_exit_steps: int = 0):
         self.llm = llm
         self.ex = executor
         self.code = code
@@ -268,6 +269,9 @@ class Solver:
         self.temperature = temperature   # 二轮/recovery 调高以换攻击多样性
         self.model_override = model_override  # 升级模型：非空时优先于配置链
         self.hint_frac = hint_frac        # 卡壳取 hint 的步数阈值（driver 按难度注入）
+        # run 81271 复盘·早停：连续这么多步没有新的 flag 形状线索（或拿旗）
+        # 就结束本次 solve，把槽位让给下一题；0 = 关闭（渗透版默认关闭）。
+        self.no_info_exit_steps = max(0, int(no_info_exit_steps or 0))
         # 阴招·天胡扫射：工具输出里见过的 flag 形状 token 全部记账，
         # solve 收尾时未提交过的自动提交（错误猜测免费，裁决替弱模型说话）
         self._harvested: list = []
@@ -458,6 +462,8 @@ class Solver:
             messages.append({"role": "user", "content": seed_note})
 
         self._last_new_info_step = 0   # 信息增益判据：收割/拿旗时重置（纪律）
+        self._last_nudge_step = 0      # stagnation nudge 的节流游标（不重置增益判据）
+        stopped_early = False
         quiet_rounds = 0
         consecutive_llm_errors = 0
         llm_down = False
@@ -487,6 +493,16 @@ class Solver:
                               self.code,
                               self._flags_baseline + len(self.flags_accepted),
                               ch.flag_count)
+                break
+            # run 81271 复盘·早停：nudge 只能提醒，不能省预算。连续
+            # no_info_exit_steps 步没有新的 flag 形状候选/收旗 = 原地打转，
+            # 直接结束本次 solve，让槽位/预算流向其他题或 recovery。
+            if (self.no_info_exit_steps
+                    and self.steps >= self.no_info_exit_steps
+                    and self.steps - self._last_new_info_step >= self.no_info_exit_steps):
+                self.log.info("solver %s: no new info for %d steps; ending early",
+                              self.code, self.steps - self._last_new_info_step)
+                stopped_early = True
                 break
             self.steps += 1
             # 卡壳取 hint（自适应）：烧掉 hint_frac 步数预算仍无任何 flag 被
@@ -684,8 +700,10 @@ class Solver:
                         messages.append({"role": "user", "content": note})
 
             # stagnation nudge（信息增益判据：收割到新 flag 形状 token
-            # 或 flag 被接受时重置——"无新信息立即换方向"纪律）
-            if self.steps - self._last_new_info_step >= 12:
+            # 或 flag 被接受时重置——"无新信息立即换方向"纪律）。节流游标
+            # 独立：不再把 _last_new_info_step 假重置，否则早停永远数不到。
+            if (self.steps - self._last_new_info_step >= 12
+                    and self.steps - self._last_nudge_step >= 12):
                 messages.append({"role": "user",
                                  "content": "[system] No new ground covered in a while. "
                                             "Doctrine reminder: this range exists to be "
@@ -694,7 +712,7 @@ class Solver:
                                             "vulnerability class, different input point), "
                                             "EXECUTE it with a tool call now, and report "
                                             "every flag-shaped string you meet."})
-                self._last_new_info_step = self.steps
+                self._last_nudge_step = self.steps
 
         # 阴招·天胡扫射：收尾前把收割到的 flag 形状 token 全部提交一遍
         try:
@@ -709,6 +727,7 @@ class Solver:
             "flags_rejected": list(self.flags_rejected),
             "llm_down": llm_down,
             "auto_submits": self.auto_submits,
+            "stopped_early": stopped_early,
         }
 
     # ------------------------------------------------------------------
