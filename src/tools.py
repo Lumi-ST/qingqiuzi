@@ -268,27 +268,40 @@ def _mini_yaml_cves(text: str) -> list:
     cur_item = None
     cur_sub = None
     nested_owner = None        # (dict, 该行 indent)：块嵌套 dict（如 headers）
+    last_list_key = "payloads"  # 当前列表归属（payloads / templates）
     for indent, line in _join_continuations(text):
         if indent == 0:
             continue           # 顶层段标记（cves:）
         is_item = line.startswith("- ")
         body = line[2:].strip() if is_item else line
         k, v = _split_kv(body)
-        if k is None:
-            continue
         if is_item and indent < 6:
             cur_item = {}      # cves 列表新条目
             cves.append(cur_item)
             cur_sub = None
             nested_owner = None
             ctx = cur_item
+            last_list_key = "payloads"
+            if k is None:
+                continue
         elif is_item:
-            cur_sub = {}       # payloads 列表新条目
+            if k is None:
+                # 裸字符串列表项（templates: 的模板路径等）：原样收进
+                # 当前列表——第八十一轮 audit 把 templates 提成一等字段。
+                if cur_item is not None:
+                    cur_item.setdefault(last_list_key, []).append(
+                        _parse_value(body))
+                cur_sub = None
+                nested_owner = None
+                continue
+            cur_sub = {}       # payloads/templates 列表新条目
             if cur_item is not None:
-                cur_item.setdefault("payloads", []).append(cur_sub)
+                cur_item.setdefault(last_list_key, []).append(cur_sub)
             nested_owner = None
             ctx = cur_sub
         else:
+            if k is None:
+                continue
             if indent == 4:
                 ctx = cur_item          # 条目字段
                 cur_sub = None
@@ -301,8 +314,10 @@ def _mini_yaml_cves(text: str) -> list:
             if ctx is None:
                 continue
         if v == "":
-            ctx[k] = [] if k == "payloads" else {}
+            ctx[k] = [] if k in ("payloads", "templates") else {}
             nested_owner = (ctx[k], indent)
+            if k in ("payloads", "templates"):
+                last_list_key = k
         else:
             ctx[k] = _parse_value(v)
             nested_owner = None
@@ -1089,6 +1104,17 @@ class ToolExecutor(ToolExtras):
                                      f"{cve}.yaml")
                 if os.path.isfile(tpath):
                     lines.append(f"    nuclei: {tpath}")
+            # 第八十一轮审计：组件型条目（gradio/mlflow/ray/...）没有
+            # http/cves/<year>/ 路径——templates: 字段直指模板库相对路径，
+            # 存在才给（本地开发机没模板库时静默跳过）。
+            if tdir:
+                for tpl in (e.get("templates") or []):
+                    tpl = str(tpl).strip()
+                    if not tpl:
+                        continue
+                    tpath2 = os.path.join(tdir, tpl)
+                    if os.path.isfile(tpath2):
+                        lines.append(f"    template: {tpl}")
             out.append("\n".join(lines))
         return "\n".join(out)
 

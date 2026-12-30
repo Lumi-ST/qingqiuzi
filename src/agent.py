@@ -520,6 +520,96 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "lfi_probe",
+            "description": ("Path-traversal / file-read probe on a URL. Fires a "
+                            "whole payload set in one call: ../ traversal depths "
+                            "1-6, encoded variants (..%2f, %2e%2e/, ....//, "
+                            "double-encoded), php://filter base64 reads, and "
+                            "absolute paths (/etc/passwd, /proc/self/environ, "
+                            "/flag...). Reports which payload read what, decodes "
+                            "base64-filter output, and surfaces any flag{...} "
+                            "found. Call it whenever a URL carries a path-ish "
+                            "parameter (?path= ?file= ?page= ?dir=) — cheaper "
+                            "than hand-rolling curl loops."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "param": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_forms",
+            "description": ("Parse every <form> on a page: method, action, every "
+                            "input name/type/default value, selects, textareas, "
+                            "and hidden CSRF fields — then hand back a ready-to-fire "
+                            "http request template per form. The fast way through "
+                            "login/upload/search walls: see the fields before "
+                            "guessing them."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bin_triage",
+            "description": ("Binary triage in one call: file type (magic sniff + "
+                            "file), checksec mitigations, ELF header, interesting "
+                            "symbols (nm), strings filtered to flags/keywords/"
+                            "URLs, and ROP gadgets (ROPgadget). Accepts a local "
+                            "path or an http(s) URL (downloaded to the workdir "
+                            "first). Every step degrades independently — missing "
+                            "tools are reported, not fatal. The first stop for any "
+                            "elf/exe/pcap-ish target."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssrf_meta",
+            "description": ("SSRF probe against cloud instance metadata: tries "
+                            "169.254.169.254 (AWS/aliyun paths) and "
+                            "metadata.google.internal (with its required header), "
+                            "both directly and THROUGH the target URL's query "
+                            "parameters (each param value swapped for the metadata "
+                            "URL). Reports which param fetched the metadata, the "
+                            "metadata body, and any flag{...} in it — the classic "
+                            "chain: SSRF -> metadata -> credentials."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "param": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "report_flag",
             "description": ("Submit a CANDIDATE flag for the current challenge. The platform judges it; "
                             "you get the verdict back (correct/awarded, or wrong/duplicate). "
@@ -1615,6 +1705,31 @@ class Solver:
                                  mode=str(args.get("mode") or ""),
                                  timeout=int(args.get("timeout") or 60),
                                  session=s)
+        if name == "lfi_probe":
+            # 第八十一轮：新工具同样被本题剩余时间封顶（八十轮③的口径）。
+            t_lfi = int(args.get("timeout") or 8)
+            if self._deadline_ts:
+                t_lfi = max(1, min(t_lfi, int(self._deadline_ts - time.time())))
+            return ex.lfi_probe(str(args.get("url", "")),
+                                param=str(args.get("param") or ""),
+                                timeout=t_lfi, session=s)
+        if name == "web_forms":
+            t_wf = int(args.get("timeout") or 10)
+            if self._deadline_ts:
+                t_wf = max(1, min(t_wf, int(self._deadline_ts - time.time())))
+            return ex.web_forms(str(args.get("url", "")), timeout=t_wf, session=s)
+        if name == "bin_triage":
+            t_bt = int(args.get("timeout") or 40)
+            if self._deadline_ts:
+                t_bt = max(1, min(t_bt, int(self._deadline_ts - time.time())))
+            return ex.bin_triage(str(args.get("target", "")), timeout=t_bt, session=s)
+        if name == "ssrf_meta":
+            t_sm = int(args.get("timeout") or 8)
+            if self._deadline_ts:
+                t_sm = max(1, min(t_sm, int(self._deadline_ts - time.time())))
+            return ex.ssrf_meta(str(args.get("url", "")),
+                                param=str(args.get("param") or ""),
+                                timeout=t_sm, session=s)
         if name == "report_flag":
             flag = str(args.get("flag", "")).strip()
             if not flag:

@@ -1,4 +1,4 @@
-  CVE / 产品指纹单（移植：88 条 CVE 情报库）
+  CVE / 产品指纹单（移植：164 条 CVE 情报库）
 
 > 用法：**指纹优先，payload 其次**。实盘 CTF 大半是"组件识别题"：
 > 先用指纹判定产品 + 版本区间，再 `kb_lookup("<产品或CVE号>")` 取对应
@@ -65,6 +65,16 @@
 - K8s dashboard | token | serviceaccount token 泄漏
 - Rancher / ArgoCD / KubeSphere | UI | 版本 -> RCE/CVE
 - OpenStack | 5000/8774 | keystone token
+
+   AI / 数据组件（第八十一轮增补）
+- Gradio | 7860 / __gradio_mode__ / Server: gradio | component_server 任意
+  方法文件读（LFI），image/download 组件 SSRF
+- MLflow | /ajax-api/2.0/mlflow/ | tracking server 无鉴权：实验枚举、
+  artifact 穿越读盘
+- Langflow | /api/v1/ + login | CVE-2025-3248 预认证 RCE：validate/code
+  执行 Python
+- Ray | 8265 dashboard | /api/jobs/ 提交任务 = RCE、/nodes 摸节点
+- Streamlit | _stcore / widget 签名 | UI 壳：旗在配置/表单/静态资产里
 
    大数据 / 数据库 / 协议
 - Hadoop YARN | 8088 未授权 | jobsubmit as-username

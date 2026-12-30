@@ -15,7 +15,7 @@ flag{…}`。看得懂命令的人不需要解释，翻报表的人需要。这�
 """
 from __future__ import annotations
 
-# 与 src/agent.py 的 TOOLS 一一对应（22 个）。tests/test_steps.py 断言两边
+# 与 src/agent.py 的 TOOLS 一一对应（26 个）。tests/test_steps.py 断言两边
 # 名字集合一致——加工具却忘了配白话解，会被那条测试钉出来。
 TOOL_PLAIN = {
     "shell":        "敲一条命令",
@@ -39,6 +39,10 @@ TOOL_PLAIN = {
     "shell_session": "在同一个 shell 里接着上一步干（环境变量不丢）",
     "jwt_probe":    "拆 JWT 看里面写了什么、签名能不能省",
     "hash_crack":   "破口令哈希",
+    "lfi_probe":    "拿 ../ 和读文件 payload 试一个 URL 参数，看它读不读文件",
+    "web_forms":    "解析页面表单：有哪些字段、提交到哪、怎么提交",
+    "bin_triage":   "二进制分诊：文件类型、保护、符号、字符串、ROP 一次看全",
+    "ssrf_meta":    "SSRF 探针：让靶子替自己取云元数据，看掉出什么来",
     "report_flag":  "把挖到的东西交上去，看平台怎么判",
 }
 

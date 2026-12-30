@@ -27,7 +27,7 @@ _RULES = [
 # Universal skill packs: loaded on EVERY challenge — getting the flag is the
 # common endpoint of all challenges, so the flag-hunt playbook is never
 # routed away (installed from the lcl-tsecbench-100 full-score kb lineage).
-# cve.md：CVE 指纹单（159 条 CVE 情报库移植）——实盘 CTF 大半是
+# cve.md：CVE 指纹单（164 条 CVE 情报库移植）——实盘 CTF 大半是
 # 「认出它是谁」的题，指纹→payload 的映射每场都用得上，故与 flaghunt 同为常驻。
 _ALWAYS = ["flaghunt.md", "cve.md"]
 

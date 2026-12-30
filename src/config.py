@@ -118,6 +118,10 @@ class Config:
     # 首轮用短预算快扫全部题目，剩余时间按 partial 优先 + 高分优先做深挖。
     first_pass_min: int = 5               # 首轮快扫单题下限（分钟）
     first_pass_max: int = 10              # 首轮快扫单题上限（分钟）
+    # 第八十一轮审计：多旗题（flag_count>=3）的首轮档——b-01/02/03 合计
+    # 4200 分，5~10min 快扫连一面旗的链都挖不完。多旗题首趟就给深挖预算。
+    first_pass_multi_min: int = 15        # 多旗题首轮快扫下限（分钟）
+    first_pass_multi_max: int = 20        # 多旗题首轮快扫上限（分钟）
     max_attempts_zero: int = 3            # 零旗题尝试上限（与 max_attempts 取小）
     no_info_exit_steps: int = 24          # 连续无新 flag 线索步数 -> 提前结束本次 solve
     partial_recovery_extra: int = 5       # 已收部分旗的题：recovery 额外预算下限（分钟）
@@ -191,6 +195,8 @@ class Config:
             stall_fraction=_env_float("AGENT_STALL_FRACTION", 0.25),
             first_pass_min=_env_int("AGENT_FIRST_PASS_MIN", 5),
             first_pass_max=_env_int("AGENT_FIRST_PASS_MAX", 10),
+            first_pass_multi_min=_env_int("AGENT_FIRST_PASS_MULTI_MIN", 15),
+            first_pass_multi_max=_env_int("AGENT_FIRST_PASS_MULTI_MAX", 20),
             max_attempts_zero=_env_int("AGENT_MAX_ATTEMPTS_ZERO", 3),
             no_info_exit_steps=_env_int("AGENT_NO_INFO_EXIT_STEPS", 24),
             partial_recovery_extra=_env_int("AGENT_PARTIAL_RECOVERY_EXTRA", 5),
@@ -245,6 +251,10 @@ class Config:
             self.first_pass_min = 1
         if self.first_pass_max < self.first_pass_min:
             self.first_pass_max = self.first_pass_min
+        if self.first_pass_multi_min < 1:
+            self.first_pass_multi_min = 1
+        if self.first_pass_multi_max < self.first_pass_multi_min:
+            self.first_pass_multi_max = self.first_pass_multi_min
         if self.max_attempts_zero < 1:
             self.max_attempts_zero = 1
         if self.no_info_exit_steps < 0:

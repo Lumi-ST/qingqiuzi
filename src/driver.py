@@ -110,10 +110,12 @@ _ROLE_POOL = (
                   "report the decoded flag."),
      "signals": r"(?i)(decode|cipher|encrypt|rot13|base64|hex|xor|decrypt|encode|解码|加密|密码)"},
     {"category": "chain-deepen",
-     "question": ("Chain deepening: a flag already landed — the NEXT stage is the "
-                  "scoring engine. Take what the first flag gave (credentials, "
-                  "files, access) and drive one level deeper: second host, second "
-                  "table, priv-esc, the vault behind the door."),
+     "question": ("Chain deepening: a flag already landed, or the challenge "
+                  "carries multiple flags — the NEXT stage is the scoring "
+                  "engine. Take what the first flag gave (credentials, files, "
+                  "access) and drive one level deeper: second host, second "
+                  "table, priv-esc, the vault behind the door; on multi-flag "
+                  "challenges, re-hunt the SAME surface for the next flag."),
      "signals": r"(?i)(vault|next stage|deeper|second flag|chain|进阶|第二)"},
 )
 
@@ -128,6 +130,7 @@ def _select_roles(ch, addrs, probe_note: str, notes_text: str,
     """
     text = " ".join(x for x in (getattr(ch, "description", "") or "",
                                 probe_note or "", notes_text or "") if x)
+    _fc = int(getattr(ch, "flag_count", 0) or 0)
     scored = []
     for i, role in enumerate(_ROLE_POOL):
         score = (1.0 if role["category"] in ("inject-data", "access-auth")
@@ -139,8 +142,13 @@ def _select_roles(ch, addrs, probe_note: str, notes_text: str,
         if role["category"] == "lateral-pivot" and len(addrs or []) > 1:
             score += 2.0                       # 多地址：横向天然有一席之地
         if (role["category"] == "chain-deepen" and landed_flags
-                and (getattr(ch, "flag_count", 0) or 0) > len(landed_flags)):
+                and _fc > len(landed_flags)):
             score += 2.0                       # 首旗已落：第二跳是得分引擎
+        elif (role["category"] == "chain-deepen" and not landed_flags
+                and _fc >= 3):
+            # 第八十一轮审计：多旗开局（b-01/02/03 = 4/6/4 面旗、合计 4200
+            # 分最亏）——首趟就给 chain-deepen 一席，别等落了旗才想起链式。
+            score += 2.0
         scored.append((score, i, role))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [role for _, _, role in scored[:max(1, n)]]
@@ -674,12 +682,16 @@ class Driver:
     def _per_challenge_budget(self, remaining_count: int,
                               first_pass: bool = False,
                               partial: bool = False,
-                              zero_retry: bool = False) -> float:
+                              zero_retry: bool = False,
+                              flag_count: int = 0) -> float:
         """单题预算（秒）。
 
         run 81271 复盘：
           * first_pass（首轮快扫）用 first_pass_min/max（默认 5~10min）——
             50 题 × 20min 下限 ÷ 3 并发要 5.5h 才扫一遍，没时间回头；
+          * 第八十一轮审计：多旗题（flag_count>=3）走 first_pass_multi_min/
+            max（默认 15~20min）——b-01/02/03 合计 4200 分，5~10min 快扫档
+            连一面旗的链都挖不完，是最亏的一档；
           * 后续轮次用 per_challenge_min/max，已落旗（partial）的题下限
             再乘 partial_budget_mult（默认 1.5）——离收齐最近的题优先吃预算。
 
@@ -695,8 +707,12 @@ class Driver:
         if first_pass:
             # 不与 per_challenge_max 打架（测试/配置可能把上限压得更小）
             cap = self.cfg.per_challenge_max * 60
-            lo = min(self.cfg.first_pass_min * 60, cap)
-            hi = min(self.cfg.first_pass_max * 60, cap)
+            if flag_count >= 3:
+                lo = min(self.cfg.first_pass_multi_min * 60, cap)
+                hi = min(self.cfg.first_pass_multi_max * 60, cap)
+            else:
+                lo = min(self.cfg.first_pass_min * 60, cap)
+                hi = min(self.cfg.first_pass_max * 60, cap)
         elif zero_retry:
             cap = self.cfg.per_challenge_max * 60
             lo = min(self.cfg.zero_retry_min * 60, cap)
@@ -1177,7 +1193,8 @@ class Driver:
         budget = self._per_challenge_budget(max(1, remaining_count),
                                             first_pass=first_pass,
                                             partial=partial_in,
-                                            zero_retry=zero_retry)
+                                            zero_retry=zero_retry,
+                                            flag_count=int(getattr(ch, "flag_count", 0) or 0))
         deadline = time.time() + budget
         # 专家 review #2：给 recovery/驾驶舱预留一片预算——主 solver 若把
         # deadline 吃满，deadline - now <= 0 会让 recover_budget=0、整个
@@ -1631,9 +1648,13 @@ class Driver:
             box = {"report": None, "error": None, "timeout": False}
             boxes.append(box)
             # 路线差异化（抄细不照抄）：第一路 = 升级模型 + 0.7 温度，
-            # 其余 = 主链模型 + 高温度；问题域互不重叠
+            # 其余 = 主链模型 + 高温度；问题域互不重叠。
+            # 第八十一轮审计：多旗题（flag_count>=3，最亏的一档）全路线
+            # 升级模型；单旗题维持首路升级的原口径。
+            _multi = int(getattr(ch, "flag_count", 0) or 0) >= 3
             model_ovr = (self.cfg.escalate_model
-                         if (i == 0 and self.cfg.escalate_model) else "")
+                         if (self.cfg.escalate_model and (i == 0 or _multi))
+                         else "")
             temp = (0.7, 0.9, 0.9)[i]
             abandon = threading.Event()
             rno = i + 1
@@ -1936,7 +1957,8 @@ class Driver:
                         remaining, first_pass=(self._pass_n == 0),
                         partial=_partial_now,
                         zero_retry=(self._pass_n != 0
-                                    and not _partial_now))
+                                    and not _partial_now),
+                        flag_count=int(getattr(ch, "flag_count", 0) or 0))
                 log.info("solving %s (score=%d flags=%d/%d) budget=%.0fmin%s",
                          ch.unique_code, ch.total_score,
                          ch.correct_flag_count, ch.flag_count,

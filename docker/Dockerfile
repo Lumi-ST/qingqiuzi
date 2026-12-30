@@ -73,6 +73,11 @@ RUN pip install --no-cache-dir --retries 10 --timeout 120 \
 RUN pip install --no-cache-dir --retries 10 --timeout 120 \
         -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
         z3-solver || true
+# ROPgadget（第八十一轮审计：bin_triage 的 ROP 面）。与 z3 同款「锦上添花」
+# 定位——装不上不拖垮构建；bin_triage 缺它会明说并跳过 ROP 层。
+RUN pip install --no-cache-dir --retries 10 --timeout 120 \
+        -i http://mirrors.cloud.tencent.com/pypi/simple/ --trusted-host mirrors.cloud.tencent.com \
+        ROPgadget || true
 
 # nuclei v3 + template library (templated scanning; the kb/
 # manuals all reference nuclei, so the binary must actually be in the image).
@@ -164,6 +169,11 @@ RUN cp /tmp/passwords_top10k.txt /opt/agent/wordlists/passwords_top10k.txt && \
       [ -f "$v" ] && cp "$v" "/opt/agent/wordlists/dirb_vuln_$(basename "$v")" || true; \
     done; \
     wc -l /opt/agent/wordlists/*.txt
+
+# Java 反序列化弹药（第八十一轮审计）：ysoserial gadget 链 + marshalsec
+# JNDI/LDAP 引用——vendor 的 jar，构建期零网络。default-jre-headless 上面
+# 已装，`java -cp /opt/agent/jars/ysoserial-all.jar ysoserial.<Gadget> ...` 即用。
+COPY vendor/ysoserial-all.jar vendor/marshalsec-all.jar /opt/agent/jars/
 
 COPY src/ /opt/agent/src/
 # Offline skill/knowledge base (GTFOBins recipes, payload collections, 6 pentest

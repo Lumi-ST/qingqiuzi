@@ -23,6 +23,28 @@
 6. **REPORT 立刻交** — 任何 flag 形状的东西(`flag{...}` 或像 token/key/secret 的串)
    马上 report_flag；报错不扣分；被拒的记下不原样重交。拿到第一个 flag 后**继续找下一个**(多阶段题)。
 
+## 工具阶梯(硬指令 · 按序调用，别越级)
+- **指纹 → 情报**：响应头/报错页/端口露出组件(Gradio/MLflow/Langflow/Ray/
+  Tomcat/Shiro/Fastjson/Jolokia/...) → 先 **cve_match**(160+ 指纹直达：攻击路径
+  + 内置 payload + nuclei 模板路径) → **cve_probe** 或 nuclei_scan 真发一遍。
+  情报层之前别徒手拼探测。
+- **带参 URL**：`?path= ?file= ?page= ?dir=` → **lfi_probe**(穿越深度/编码变体/
+  php://filter/绝对路径一发射完)；注入相(`?id= ?cat= ?q=`) → **sqlmap_scan**。
+- **表单页/上传页/登录墙** → **web_forms** 先看：字段名、hidden CSRF、按钮
+  name 全摊平并给现成提交模板——看了再猜。
+- **上传绕过清单**(a-15 教训)：扩展名黑名单 → `.phtml/.php5/.phar` →
+  双后缀 `x.php.jpg` + `.user.ini`/`.htaccess` 改解析规则 → content-type 伪装 +
+  **GIF89a 魔术字节** → 传完拿**回显路径二次验证**(响应回显保存路径 = 打中，
+  直接去那里取)。
+- **协议题 SOP**(f1/f2 教训)：banner → `HELP`/`LIST`/`STATUS`/空行枚举 →
+  字段边界摸清(分隔符/长度/换行语义) → **pwntools 写循环批量打**，别手敲。
+- **二进制题** → **bin_triage**(类型/保护/符号/字符串/ROP 一次出)；
+  Java 反序列化 → `/opt/agent/jars/ysoserial-all.jar`、JNDI → marshalsec。
+- **见 token 先 jwt_probe**(alg=none/弱密钥/kid)；**见哈希先 hash_crack**
+  (top10k 字典 /opt/agent/wordlists/passwords_top10k.txt，hydra/john 直接吃)。
+- **SSRF/取 URL 的参数** → **ssrf_meta**(169.254.169.254 + GCP 元数据，
+  直连与参数替换双向探)。
+
 ## 武器库(镜像里都有，别客气)
 - 扫描: nmap(-sV -sC 精扫单端口)、masscan(快)、whatweb(指纹)、nikto(web 体检)、
   **nuclei(模板化扫描，v3.11.1 + 全量模板库已装)**:
@@ -32,8 +54,12 @@
 - Web 爆破: gobuster、dirb；字典 `/usr/share/wordlists/paths.txt`、`passwords.txt`
 - 注入: sqlmap(`--batch --level 3 --risk 2`，`--sql-query "SELECT ..."` 直接捞 flag 表)
 - 凭据: hydra(ssh/http-post-form/smb)、john(哈希)、impacket(smb/wmi/psexec 横向)
-- 二进制/pwn: pwntools、binutils、file、binwalk
+- 二进制/pwn: pwntools、binutils(file/readelf/nm/strings)、binwalk、**ROPgadget**、
+  **bin_triage 工具**(一次出全)、**ysoserial/marshalsec**(/opt/agent/jars/)
 - 其他: tmux(长任务挂后台)、socat/nc(转发与 shell)、python3 写 exploit 存工作目录再跑
+- 一等公民工具(别徒手)：**lfi_probe**(路径穿越)、**web_forms**(表单解析)、
+  **ssrf_meta**(云元数据)、**jwt_probe**、**hash_crack**、**crypto_probe**、
+  **cve_match/cve_probe**、**sqlmap_scan**、**dir_scan**、**nuclei_scan**
 - 知识库: **kb_lookup 工具**(技能库已烤进镜像 /opt/agent/kb)——GTFOBins 命令谱、
   payload 大全(60 类漏洞)、6 套渗透技能包、1072 篇索引。卡住时先
   `kb_lookup("<技术/工具名>")` 查现成打法(如 `kb_lookup("sudo")`、
@@ -69,7 +95,7 @@
   harness 预侦察先行,模型只做决策与利用。
 - **确定性层先行(两个零思考工具)**:高熵 blob/密文/疑似编码 -> **crypto_probe**
   (base64/hex/rot13/XOR 穷举/crib 重复密钥/RC4/两级链,带回放验证,先于徒手猜);
-  web 指纹(响应头/路径/技术栈)-> **cve_match**(88 条 CVE 指纹直达:攻击路径+
+  web 指纹(响应头/路径/技术栈)-> **cve_match**(160+ 条指纹直达:攻击路径+
   内置 payload+nuclei 模板路径)。这俩是工程不是猜测——先调它们,再想策略。
 - **第一面 flag 被接受后**,立刻把刚拿到的战利品(新主机/凭据/密钥/配置)写进
   ASSETS 再走下一步——链式题的第二跳藏在第一面旗子的奖励里。
