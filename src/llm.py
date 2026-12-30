@@ -117,11 +117,17 @@ class LLMClient:
 
     def chat(self, messages: list, tools: list | None = None,
              temperature: float = 0.2, max_tokens: int = 8192,
-             model: str = "") -> dict:
+             model: str = "", timeout: float = 0.0,
+             deadline_ts: float = 0.0) -> dict:
         """Return the assistant message dict: {role, content, tool_calls?}.
 
         model: 单次调用的升级覆盖（多通道轮询的 CTF 化简版）——非空时
         该模型插到回退链最前优先尝试，配置链整体仍作为兜底。
+
+        timeout / deadline_ts（第八十轮审计③）：单次尝试的超时 =
+        min(self.timeout, timeout)；deadline_ts 过后不再重试本模型、
+        也不再落下一模型——d-04 的 LLM 链挂 4 分钟（180s×3）watchdog
+        杀不到，就是没把本题剩余时间传进来。
         """
         if not self.models:
             raise LLMError("no models configured")
@@ -135,9 +141,18 @@ class LLMClient:
             chain.insert(0, model)
         last_err: Exception | None = None
         for mdl in chain:
+            # 第八十轮审计③：deadline 已过——下一模型也不试了。
+            if deadline_ts and time.time() >= deadline_ts:
+                log.warning("deadline passed; not trying model=%s", mdl)
+                break
             for attempt in range(1, self.retries_per_model + 2):
+                if deadline_ts and time.time() >= deadline_ts:
+                    break   # 本模型的重试也停
+                eff_timeout = (min(self.timeout, timeout)
+                               if timeout and timeout > 0 else self.timeout)
                 try:
-                    resp = self._chat_once(mdl, messages, tools, temperature, max_tokens)
+                    resp = self._chat_once(mdl, messages, tools, temperature,
+                                           max_tokens, timeout=eff_timeout)
                     self.last_model = mdl
                     return resp
                 except LLMAuthError:
@@ -160,7 +175,8 @@ class LLMClient:
     # ------------------------------------------------------------------
     def _chat_once(self, model: str, messages: list, tools: list | None,
                    temperature: float, max_tokens: int,
-                   _schema: str = "full", _doubled: bool = False) -> dict:
+                   _schema: str = "full", _doubled: bool = False,
+                   timeout: float = 0.0) -> dict:
         effective_tools = tools
         if tools and _schema == "simple":
             effective_tools = _simplify_tools(tools)
@@ -185,7 +201,8 @@ class LLMClient:
         )
         self.calls += 1
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            to = timeout if timeout and timeout > 0 else self.timeout
+            with urllib.request.urlopen(req, timeout=to) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
             raw = ""
@@ -213,11 +230,13 @@ class LLMClient:
                     log.warning("model=%s 400 with full tools; retrying with "
                                 "simplified schema: %s", model, raw)
                     return self._chat_once(model, messages, tools, temperature,
-                                           max_tokens, _schema="simple")
+                                           max_tokens, _schema="simple",
+                                           timeout=timeout)
                 self.no_tools_fallbacks += 1
                 log.warning("model=%s 400 even with simple tools; retrying "
                             "without tools: %s", model, raw)
-                return self._chat_once_no_tools(model, messages, temperature, max_tokens)
+                return self._chat_once_no_tools(model, messages, temperature,
+                                                max_tokens, timeout=timeout)
             raise LLMError(f"HTTP {e.code}: {raw}")
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise LLMError(f"transport: {type(e).__name__}: {e}")
@@ -241,7 +260,7 @@ class LLMClient:
             if not _doubled and max_tokens < 16384:
                 return self._chat_once(model, messages, tools, temperature,
                                        max_tokens * 2, _schema=_schema,
-                                       _doubled=True)
+                                       _doubled=True, timeout=timeout)
         msg = {
             "role": "assistant",
             "content": _content_to_text(choice.get("content")),
@@ -252,7 +271,8 @@ class LLMClient:
 
     def _chat_once_no_tools(self, model: str, messages: list,
                             temperature: float, max_tokens: int,
-                            _doubled: bool = False) -> dict:
+                            _doubled: bool = False,
+                            timeout: float = 0.0) -> dict:
         # 专家 review（三轮）：无工具降级路径原先不计数，summary 的 calls
         # 在网关不支持 tools 时系统性偏小。与 _chat_once 同口径计一次。
         self.calls += 1
@@ -273,7 +293,8 @@ class LLMClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            to = timeout if timeout and timeout > 0 else self.timeout
+            with urllib.request.urlopen(req, timeout=to) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
             choice = body["choices"][0]["message"]
             self._accumulate_usage(model, body)
@@ -284,7 +305,8 @@ class LLMClient:
                 if not _doubled and max_tokens < 16384:
                     return self._chat_once_no_tools(model, messages,
                                                     temperature, max_tokens * 2,
-                                                    _doubled=True)
+                                                    _doubled=True,
+                                                    timeout=timeout)
             return {"role": "assistant",
                     "content": _content_to_text(choice.get("content"))}
         except Exception as e:  # noqa: BLE001

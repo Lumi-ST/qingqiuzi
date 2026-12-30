@@ -116,7 +116,8 @@ class _RecLLM(LLMClient):
         self.seen_models: list = []
         self._fail = set(fail_models)
 
-    def _chat_once(self, model, messages, tools, temperature, max_tokens):
+    def _chat_once(self, model, messages, tools, temperature, max_tokens,
+                   timeout: float = 0.0):
         self.seen_models.append(model)
         if model in self._fail:
             raise LLMError(f"{model} is down")
@@ -157,7 +158,8 @@ class EscalationRouting(unittest.TestCase):
                 super().__init__(models)
                 self.retries_per_model = 2   # 有重试的话 ghost 会被打 3 次
 
-            def _chat_once(self, model, messages, tools, temperature, max_tokens):
+            def _chat_once(self, model, messages, tools, temperature,
+                           max_tokens, timeout: float = 0.0):
                 self.seen_models.append(model)
                 if model == "ghost":
                     raise LLMModelMissing("HTTP 404: model ghost not found")

@@ -484,8 +484,12 @@ class Driver:
         return False
 
     # ------------------------------------------------------- flag pipeline
-    def _report_flag(self, code: str, flag: str) -> dict:
-        """Single choke point for flag submission. Platform verdict is truth."""
+    def _report_flag(self, code: str, flag: str,
+                     evidence: list | None = None) -> dict:
+        """Single choke point for flag submission. Platform verdict is truth.
+
+        evidence（第八十轮审计④）：solver 的证据台账（本 solve 工具输出）。
+        变体只对「确实出现过」的候选喷——None（直调/测试）不查。"""
         self.log_event("flag_candidate", code=code, flag=flag[:80])
         if self.cfg.dry_run:
             return {"correct": None, "awarded": 0, "dry_run": True,
@@ -529,6 +533,12 @@ class Driver:
             # 第七十九轮审计②：只对通过校验的候选生成变体——awk 输出
             # `1{print $2, $3}` 之类不再喷大小写变体（b-01：1 误判变 3 fail）。
             if not _looks_like_flag(flag):
+                return verdict
+            # 第八十轮审计④：台账非空而旗不在其中 = 没见过 → 不喷变体
+            # （c-05：flag{test} 页面示例被放大成 3 次失败）。子串口径，
+            # 与 solver 证据门槛一致。
+            if evidence is not None and not any(
+                    flag in str(e) for e in evidence):
                 return verdict
             for vf in _flag_norm_variants(flag, _pref):
                 if (code, vf) in self._variant_tried:
@@ -1241,8 +1251,23 @@ class Driver:
                     probe_url = cand if "://" in cand else f"http://{cand}"
                     probe = self.executor.http("GET", probe_url, timeout=10)
                     head = (probe or "").splitlines()[0] if probe else "(empty)"
-                    if not head.startswith("HTTP error"):
+                    # 第八十轮审计①：连上但不讲 HTTP 的协议服务——banner
+                    # 就是一手情报，记 non-HTTP service；_range_broken 看
+                    # 不到 PROBE FAILED，健康容器不再被误判「坏了」重启。
+                    if "non-HTTP response" in head:
+                        banner = head.split("non-HTTP response:", 1)[-1].strip()
+                        head = f"non-HTTP service: {banner[:70]}"
                         break
+                    if not head.startswith("HTTP error"):
+                        break   # 真 HTTP 应答
+                    # 连不上（refused/timeout）才记 PROBE FAILED——其余
+                    # 地址可能还活着，继续试。
+                    _low = head.lower()
+                    if any(k in _low for k in ("refused", "timed out",
+                                               "timeouterror", "urlopen error",
+                                               "connection")):
+                        head = ("PROBE FAILED: "
+                                + head.split("HTTP error: ", 1)[-1][:60])
                 probe_note = f"{probe_addr} -> {head[:80]}"
                 self.log_event("target_probe", code=code, addr=probe_addr,
                                result=head[:120])

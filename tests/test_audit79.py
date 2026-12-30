@@ -308,8 +308,10 @@ class ToolCallGovernance(unittest.TestCase):
         import tools as tools_mod
         self.assertEqual(tools_mod.SHELL_DEFAULT_TIMEOUT, 60)
         src = inspect.getsource(Solver._dispatch)
-        self.assertIn("timeout=int(args.get(\"timeout\") or 60)", src)
-        self.assertIn("timeout=int(args.get(\"timeout\") or 40)", src)
+        # 第八十轮审计③：默认值挪进 t_shell/t_py 变量（再被剩余时间封顶），
+        # 源码钉值跟着形状走——默认值语义不变（60/40）。
+        self.assertIn('t_shell = int(args.get("timeout") or 60)', src)
+        self.assertIn('t_py = int(args.get("timeout") or 40)', src)
 
 
 # ------------------------------------------------------- ① 端口就绪 + recon

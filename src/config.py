@@ -99,7 +99,9 @@ class Config:
     api_base: str = ""   # 无烤死默认：AGENT_API_BASE 必填（.env.example 有模板）
     api_key: str = ""
     models: list = field(default_factory=list)
-    llm_timeout: int = 180
+    llm_timeout: int = 120   # 第八十轮审计③：180->120（单模型单次尝试的
+                             # 超时上限；d-04 挂 4 分钟的教训。per-call 还有
+                             # 本题剩余时间封顶，见 agent.Solver 主循环）
     # --- Scheduling / budget ---
     total_minutes: int = 350          # wall-clock budget for the whole run
     parallel: int = 1                 # active challenges（平台上限 3，run 75495 实证）
@@ -177,7 +179,7 @@ class Config:
             api_base=_env("AGENT_API_BASE"),
             api_key=_env("AGENT_API_KEY"),
             models=models,
-            llm_timeout=_env_int("AGENT_LLM_TIMEOUT", 180),
+            llm_timeout=_env_int("AGENT_LLM_TIMEOUT", 120),
             total_minutes=_env_int("AGENT_TOTAL_MINUTES", 350),
             parallel=_env_int("AGENT_PARALLEL", 1),
             max_steps_per_challenge=_env_int("AGENT_MAX_STEPS", 90),

@@ -188,13 +188,28 @@ class RangeBroken(unittest.TestCase):
         self.assertTrue(drv._range_broken("c1", "partial", "ok"))
 
 
+class _AliveHandler(BaseHTTPRequestHandler):
+    """200 + hello——RecoverySkipOnStall 的「活靶场」用。"""
+
+    def do_GET(self):
+        body = b"hello"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
 class RecoverySkipOnStall(unittest.TestCase):
     """早停 + 零旗 -> 不进 recovery（别把剩余 deadline 喂给驾驶舱）。"""
 
     class _FC:
-        def __init__(self):
+        def __init__(self, port: int):
             self.starts = 0
             self.closes = 0
+            self.port = port
 
         def list_challenges(self):
             c = _ch()
@@ -203,7 +218,7 @@ class RecoverySkipOnStall(unittest.TestCase):
 
         def start_challenge(self, code):
             self.starts += 1
-            return StartResult(code, ["127.0.0.1:9301"])
+            return StartResult(code, [f"127.0.0.1:{self.port}"])
 
         def submit_flag(self, code, flag):
             return SubmitResult(False, 0, 0, 0, 1, None)
@@ -230,16 +245,25 @@ class RecoverySkipOnStall(unittest.TestCase):
 
     def _run(self, skip: bool):
         work = tempfile.mkdtemp(prefix="tsec-r4-rec-")
+        # 第八十轮审计①：refused 探针现在记 PROBE FAILED（_range_broken
+        # 判坏靶场）——本类钉的是「靶场活着 -> recovery 原地打」，
+        # 所以给一个真在听的端口，别把 refused 当靶场状态测。
+        srv = HTTPServer(("127.0.0.1", 0), _AliveHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
         drv = Driver(_cfg(workdir=work,
                           state_dir=os.path.join(work, ".state"),
                           total_minutes=60, max_steps_per_challenge=4,
                           no_info_exit_steps=2,
                           skip_recovery_on_stall=skip,
                           cockpit_routes=2), llm=self._NeverLLM())
-        fc = self._FC()
+        fc = self._FC(srv.server_address[1])
         drv.client = fc
-        with mock.patch("time.sleep"):
-            drv._solve_challenge(_ch(), remaining_count=1)
+        try:
+            with mock.patch("time.sleep"):
+                drv._solve_challenge(_ch(), remaining_count=1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
         return drv, fc
 
     def test_stall_zero_flag_skips_recovery(self):

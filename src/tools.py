@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import http.cookiejar
+import http.client
 import json
 import os
 import re
@@ -692,6 +693,14 @@ class ToolExecutor(ToolExtras):
             final_url = url
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             return f"HTTP error: {type(e).__name__}: {e}"
+        except http.client.HTTPException as e:
+            # 第八十轮审计①：连上但不讲 HTTP 的协议服务（BadStatusLine /
+            # RemoteDisconnected / IncompleteRead…）——banner 首行就是一手
+            # 情报，原样带回。旧码让它穿透到 target_probe 的 except ->
+            # PROBE FAILED -> _range_broken 判靶场坏了重启（f1 系列协议题
+            # 正常打满 8 分钟后被关进重开）。
+            line = str(getattr(e, "line", "") or "").strip() or str(e).strip()
+            return f"HTTP error: non-HTTP response: {line[:160]}"
 
         elapsed = time.time() - t0
         text = body_b.decode("utf-8", errors="replace")

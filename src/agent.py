@@ -33,6 +33,14 @@ FLAG_RE = re.compile(r"\b\w{1,20}\{[^{}\n]{1,300}\}")
 # driver 变体生成全走它。
 _FLAG_SHAPE_RE = re.compile(r"^([A-Za-z_]\w*)\{(.*)\}$", re.S)
 _FLAG_BODY_BAD_RE = re.compile(r"[\s$\"'`;|&]")
+# 第八十轮审计④：占位词体内黑名单——c-05 的 flag{test}（页面示例/猜测）
+# 被变体放大成 FLAG{test}/FLAG{TEST} 三次失败。命中即不算真旗。
+_FLAG_BODY_PLACEHOLDERS = frozenset((
+    "test", "flag", "demo", "example", "sample", "challenge", "null",
+    "none", "123", "1234", "12345", "abc123", "xxx", "placeholder",
+    "your_flag", "your_flag_here", "tbd", "todo", "hello", "world",
+    "ctf", "flag_flag",
+))
 
 
 def _looks_like_flag(tok) -> bool:
@@ -45,6 +53,9 @@ def _looks_like_flag(tok) -> bool:
     if not m:
         return False
     if m.group(1).isdigit():
+        return False
+    # 第八十轮审计④：占位词体（大小写不敏感）不算真旗
+    if m.group(2).strip().lower() in _FLAG_BODY_PLACEHOLDERS:
         return False
     return not _FLAG_BODY_BAD_RE.search(m.group(2))
 
@@ -956,6 +967,13 @@ class Solver:
             chat_kwargs = {}
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
+            # 第八十轮审计③：单次 LLM 尝试的超时被本题剩余时间封顶，
+            # deadline 过后 chat 不再重试下一模型——d-04 的 LLM 链挂
+            # 4 分钟（180s×3 次尝试）watchdog 杀不到，就是没传这个。
+            if self._deadline_ts:
+                chat_kwargs["timeout"] = max(20.0,
+                                             self._deadline_ts - time.time())
+                chat_kwargs["deadline_ts"] = self._deadline_ts
             # 第七十九轮审计④：步级埋点起点（llm_ms / tools_ms 分账）。
             _t_llm0 = time.time()
             try:
@@ -1280,8 +1298,12 @@ class Solver:
     # solver 永远数不到早停，与上面注释的意图相反。加一条排除：纯数字
     # 主机名 + 两位以内端口（时钟形态）不算战利品；带点的 IP 与带字母的
     # 主机名照旧认（127.0.0.1:80、db:5432 都留着）。
-    _PROG_HOST = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9._-]+):(\d{2,5})\b")
-    _PROG_CLOCK = re.compile(r"^\d+$")
+    # 第八十轮审计②再收紧：host 只认 IPv4 或字母开头——纯数字/日期样式
+    # host（"-12-30T01:22"、"404:273"、"T01:22"）一律不算；ISO 日期时间
+    # 串在扫之前先剔除（_progress_signal）。端口加 1~65535 范围校验。
+    _PROG_HOST = re.compile(
+        r"\b((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z][A-Za-z0-9.-]*):(\d{1,5})\b")
+    _PROG_ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?")
     _PROG_CRED = re.compile(
         r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|user|username)"
         r"\b\s*[:=]\s*(\S+)")
@@ -1347,13 +1369,19 @@ class Solver:
         s = str(text or "")
         if not s or s.startswith(("tool error:", "HTTP error:")):
             return False
+        # 第八十轮审计②：ISO/日期时间串先剔除——"2026-12-30T01:22" 的
+        # "T01:22" 会被 host 正则当成 host="T01" port="22"，d-04 因此
+        # 每步都算「有新进展」、早停一直数不到，拖到 watchdog 超时。
+        s = self._PROG_ISO.sub(" ", s)
         fresh: list = []
         for m in self._PROG_UID.finditer(s):
             fresh.append("uid:" + m.group(0))
         for m in self._PROG_HOST.finditer(s):
             h, prt = m.group(1), m.group(2)
-            if self._PROG_CLOCK.match(h) and len(prt) <= 2:
-                continue        # 时钟形态（"12:30"），不是 host:port
+            # host 正则已要求字母开头或 IPv4——纯数字 host（时钟/状态码
+            # 组合如 "404:273"）进不来；这里再兜一道端口范围。
+            if not 1 <= int(prt) <= 65535:
+                continue
             fresh.append("hp:%s:%s" % (h, prt))
         for m in self._PROG_CRED.finditer(s):
             fresh.append("cred:%s=%s" % (m.group(1).lower(), m.group(2)[:48]))
@@ -1458,8 +1486,13 @@ class Solver:
         ex = self.ex
         s = self.code   # session 隔离键：并行 worker 下各题互不串味
         if name == "shell":
+            # 第八十轮审计③：工具超时同样被本题剩余时间封顶。
+            t_shell = int(args.get("timeout") or 60)
+            if self._deadline_ts:
+                t_shell = max(1, min(t_shell,
+                                     int(self._deadline_ts - time.time())))
             return ex.shell(args.get("command", ""),
-                            timeout=int(args.get("timeout") or 60),
+                            timeout=t_shell,
                             background=bool(args.get("background")),
                             session=s)
         if name == "bg_tail":
@@ -1501,8 +1534,11 @@ class Solver:
             return ex.cve_match(str(args.get("text", "")),
                                 int(args.get("limit") or 5))
         if name == "python":
+            t_py = int(args.get("timeout") or 40)
+            if self._deadline_ts:
+                t_py = max(1, min(t_py, int(self._deadline_ts - time.time())))
             return ex.python(str(args.get("code", "")),
-                             timeout=int(args.get("timeout") or 40),
+                             timeout=t_py,
                              session=s)
         if name == "dir_scan":
             return ex.dir_scan(str(args.get("url", "")),
@@ -1603,7 +1639,14 @@ class Solver:
                         if str(args.get(k) or "").strip()}
                 verdict = ex.on_finding(self.code, flag, meta)
             elif ex.on_report_flag:
-                verdict = ex.on_report_flag(self.code, flag)
+                # 第八十轮审计④：把证据台账交给 driver——变体只对「确实
+                # 在工具输出出现过」的候选喷。两参回调（测试替身/旧接线）
+                # 走 TypeError 兜底。
+                try:
+                    verdict = ex.on_report_flag(self.code, flag,
+                                                evidence=self._evidence)
+                except TypeError:
+                    verdict = ex.on_report_flag(self.code, flag)
             else:
                 verdict = {"error": "not wired"}
             # 专家 review（三轮）：三态分明，别把"已计过分"和"演练"记成判错。
