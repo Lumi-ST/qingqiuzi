@@ -26,8 +26,66 @@ log = logging.getLogger("agent")
 # 真值仍由平台裁决（report_flag -> 平台 verdict）。
 FLAG_RE = re.compile(r"\b\w{1,20}\{[^{}\n]{1,300}\}")
 
+# 第七十九轮审计②：「这算不算旗形状候选」的真门槛。FLAG_RE 是宽网
+# （awk 输出 `1{print $2, $3}` 也会被捞进 _harvested 然后天胡自动交），
+# _looks_like_flag 是筛子：前缀字母/下划线开头且非纯数字；体内禁
+# 空白/$/引号/;|&/反引号；整体 ≥4 字符。收割/nudge/hail-mary/
+# driver 变体生成全走它。
+_FLAG_SHAPE_RE = re.compile(r"^([A-Za-z_]\w*)\{(.*)\}$", re.S)
+_FLAG_BODY_BAD_RE = re.compile(r"[\s$\"'`;|&]")
+
+
+def _looks_like_flag(tok) -> bool:
+    """旗形状校验（第七十九轮审计②）：b-01 的 `1{print $2, $3}`
+    与「9 位哈希转写错的盲猜」都不再进候选池/变体池。"""
+    t = str(tok or "").strip()
+    if len(t) < 4:
+        return False
+    m = _FLAG_SHAPE_RE.match(t)
+    if not m:
+        return False
+    if m.group(1).isdigit():
+        return False
+    return not _FLAG_BODY_BAD_RE.search(m.group(2))
+
+
+# 第七十九轮审计③：跨步同调用缓存。结果只取决于参数的工具（确定性
+# 读/扫描）才进缓存；http 只算 GET。shell/write_file 是会改状态的
+# 两个工具——它们一出现，缓存整体作废（靶场侧可能已变）。
+_CACHE_TOOLS = frozenset(("read_file", "list_dir", "kb_lookup", "port_scan",
+                          "dir_scan", "nuclei_scan", "tcp"))
+
+
+def _cacheable(name: str, args: dict) -> bool:
+    if name in _CACHE_TOOLS:
+        return True
+    if name == "http":
+        return str(args.get("method", "GET")).upper() == "GET"
+    return False
+
+
+def _call_key(name: str, args: dict) -> str:
+    """去重/缓存键：工具名 + 参数规范化指纹。"""
+    try:
+        blob = json.dumps(args, sort_keys=True, ensure_ascii=False,
+                          default=str)
+    except (TypeError, ValueError):
+        try:
+            blob = repr(sorted((str(k), str(v))
+                               for k, v in (args or {}).items()))
+        except (AttributeError, TypeError):
+            blob = repr(args)
+    return name + "|" + blob[:500]
+
+
 # 对话历史裁剪：system 之外最多保留最近 N 条消息（含 flag{ 的历史消息不裁）。
 HISTORY_KEEP = 24
+
+# 第七十九轮审计③：每步工具调用批量上限。a-18 一步喷 99 个调用
+# （shell 55 次）、a-13 同轮 4 个一样的 GET /login——弱模型把
+# tool_calls 当许愿单。单步最多执行这么多个，其余回「跳过原因」
+# （tool_call_id 配对保持完整，不炸 API）。
+TOOL_BATCH_CAP = 4
 
 TOOL_SCHEMAS = [
     {
@@ -37,7 +95,7 @@ TOOL_SCHEMAS = [
             "description": ("Run a bash command on the attacking box. Each challenge has its own "
                             "isolated working directory; it persists between calls (`cd dir` alone "
                             "changes it). Set background=true for long-running jobs (returns a job "
-                            "id; tail it with the bg_tail tool). Timeout default 120s, max 600s."),
+                            "id; tail it with the bg_tail tool). Timeout default 60s, max 600s."),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -631,6 +689,11 @@ class Solver:
         # 任何 flag 被接受时调用一次（空 hint 零扣分，见官方文档 §5.3）。
         self._hint_provider = hint_provider
         self._hint_fetched = False
+        # 第七十九轮审计③④：本题墙钟截止（solve() 入口写入）+ 跨步
+        # 同调用缓存（solve() 入口重置）。
+        self._deadline_ts: float = 0.0
+        self._call_cache: dict = {}
+        self._evidence: list = []   # 证据台账（solve 入口重置；直调 _dispatch 也安全）
 
     def _abandoned(self) -> bool:
         if self._stop_check is not None and self._stop_check():
@@ -691,6 +754,19 @@ class Solver:
             "the range must stay usable for later stages.\n"
             "7. Prefer standard, well-known tooling and syntax. Read tool output "
             "carefully before the next move.\n\n"
+            "## Tool discipline (hard constraints)\n"
+            "- HTTP work -> the `http` tool; scans -> `port_scan` / "
+            "`dir_scan` / `nuclei_scan`; scripting -> `python`. A dedicated "
+            "tool beats hand-rolled curl/wget/nc pipelines in shell.\n"
+            f"- `notes_{self.code}.md` is injected into this prompt when it "
+            "exists — build on it and keep APPENDING to it, but do not "
+            "read_file it over and over.\n"
+            "- Never report_flag a string you have not seen VERBATIM in a "
+            "tool output this solve (the evidence gate rejects the rest).\n"
+            "- Same tool + same arguments twice = the second call is a "
+            "replay with a warning. Change the vector instead.\n"
+            "- Each turn: prefer ONE decisive call over five exploratory "
+            "ones. Steps are scored against the clock.\n\n"
             "## Methodology playbook\n" + knowledge + "\n\n"
             "## Current challenge\n" + self._fmt_challenge(ch, addrs)
         )
@@ -797,6 +873,13 @@ class Solver:
 
         self._last_new_info_step = 0   # 信息增益判据：收割/拿旗时重置（纪律）
         self._last_nudge_step = 0      # stagnation nudge 的节流游标（不重置增益判据）
+        # 第七十九轮审计③：每 solve 重置——去重/缓存只覆盖本 solve。
+        self._deadline_ts = deadline_ts
+        self._call_cache = {}
+        # 第七十九轮审计②：证据台账——非 report_flag 工具调用的输出原文。
+        # 证据门槛查这本账（report_flag 自己的裁决输出不回显旗，不能算
+        # 证据；脚本化测试与 hail-mary 直调时账本为空 -> 门槛不挡）。
+        self._evidence: list = []
         stopped_early = False
         quiet_rounds = 0
         consecutive_llm_errors = 0
@@ -842,8 +925,9 @@ class Solver:
             # 卡壳取 hint（自适应）：烧掉 hint_frac 步数预算仍无任何 flag 被
             # 接受时取一次平台提示注入上下文。hint 可能为空（官方文档 §5.3：
             # 为空时扣分比例为 0），所以"卡壳才取"几乎零成本。hint_frac 由
-            # driver 按难度注入（hard 0.25 / medium 0.4 / easy 0.55）——
-            # hard 优先拿外部输入（专家 review #9）。
+            # driver 按难度注入（hard 0.4 / medium 0.6 / easy 0.75）——
+            # hard 优先拿外部输入（专家 review #9）；第七十九轮审计⑤
+            # 整体后移：19min 实盘注入 3 次 hint，hint 扣分，省着点用。
             if (self._hint_provider is not None and not self._hint_fetched
                     and not self.flags_accepted
                     and self.steps >= max(3, int(max_steps * self.hint_frac))):
@@ -872,6 +956,8 @@ class Solver:
             chat_kwargs = {}
             if self.model_override:
                 chat_kwargs["model"] = self.model_override
+            # 第七十九轮审计④：步级埋点起点（llm_ms / tools_ms 分账）。
+            _t_llm0 = time.time()
             try:
                 resp = self.llm.chat(messages, tools=self.tool_schemas(),
                                      temperature=self.temperature,
@@ -893,8 +979,10 @@ class Solver:
                     break
                 messages.append({"role": "user",
                                  "content": f"(transient LLM error: {e}; continue where you left off)"})
+                self._log_timing(self.steps, _t_llm0, None, 0)
                 continue
             consecutive_llm_errors = 0   # 成功调用即复位
+            _t_llm1 = time.time()
             if self._abandoned():
                 self.log.warning("solver %s abandoned by watchdog (post-LLM)", self.code)
                 break
@@ -908,7 +996,9 @@ class Solver:
                 # （常见于网关降级/纯文本习惯的模型）——替它执行，别空手关闭
                 fence = _extract_code_fence(resp.get("content") or "")
                 if fence:
-                    out = self.ex.shell(fence, timeout=120, session=self.code)
+                    out = self.ex.shell(fence, timeout=60, session=self.code)
+                    self._evidence.append(str(out))
+                    self._log_timing(self.steps, _t_llm0, _t_llm1, 1)
                     messages.append({"role": "user",
                                      "content": "[system] You issued a command "
                                                 "without a tool call; it was "
@@ -919,6 +1009,7 @@ class Solver:
                 # Model went quiet：第 1 轮 nudge，第 2 轮起走"最后推退"逻辑
                 # （见下，细节 4 移植——预算宽裕时不许模型收工走人）。
                 quiet_rounds += 1
+                self._log_timing(self.steps, _t_llm0, _t_llm1, 0)
                 if self.steps >= max_steps - 1:
                     break   # 步数预算用尽：正常收尾（hail-mary 在循环外兜底）
                 if quiet_rounds == 1:
@@ -949,7 +1040,9 @@ class Solver:
                 continue
             quiet_rounds = 0
 
-            for tc in tool_calls:
+            # 第七十九轮审计③：同轮去重表（键 = 工具 + 参数指纹）。
+            step_seen: dict = {}
+            for idx, tc in enumerate(tool_calls):
                 # 专家 review（三轮）：网关可能回缺 function、或 function 不是
                 # dict 的 tool_call——name/arguments 的取用原本整段在 try 之外，
                 # 一条坏条目就把整次 solve 炸成 solver_crash、白烧本题预算。
@@ -960,34 +1053,74 @@ class Solver:
                 except (KeyError, TypeError, AttributeError) as e:
                     name = ""
                     self.log.warning("malformed tool_call (%s): %r",
-                                     type(e).__name__, tc)
+                                      type(e).__name__, tc)
                     result = (f"tool error: malformed tool_call "
                               f"({type(e).__name__}) — skipped")
                 else:
                     if self._abandoned():
                         break   # watchdog 已放弃：不再启动新的工具调用
+                    # 第七十九轮审计③：每步批量上限——a-18 28 步打了
+                    # 99 次工具。超限的调用回明确原因（配对完整）。
+                    if idx >= TOOL_BATCH_CAP:
+                        result = (f"[step cap] call #{idx + 1} skipped — at "
+                                  f"most {TOOL_BATCH_CAP} tool calls per "
+                                  "step; re-issue the decisive one first "
+                                  "next step")
+                    # 第七十九轮审计③：每个调用之前查截止——原先只在
+                    # 步与步之间查，一步之内 4 个慢工具能越权吃满预算。
+                    elif self._deadline_ts and time.time() >= self._deadline_ts:
+                        result = ("[deadline] this challenge's wall-clock "
+                                  "budget is exhausted — call skipped; wrap "
+                                  "up with what you have")
                     # 云端网关怪癖：arguments 可能已是 dict、可能带脏字符
                     # （前后缀/未转义），逐级抢救，别让整个工具调用报废
-                    raw_args = tc["function"].get("arguments")
-                    if isinstance(raw_args, dict):
-                        args = raw_args
                     else:
-                        try:
-                            args = json.loads(raw_args or "{}")
-                        except (json.JSONDecodeError, TypeError):
-                            s = str(raw_args or "")
-                            i, j = s.find("{"), s.rfind("}")
-                            if 0 <= i < j:
-                                try:
-                                    args = json.loads(s[i:j + 1])
-                                except json.JSONDecodeError:
-                                    args = {}
-                    try:
-                        result = self._dispatch(name, args, ch)
-                    except Exception as e:  # noqa: BLE001
-                        # 工具异常绝不击穿 solve：转成文本结果喂回模型
-                        self.log.error("tool %s crashed: %s", name, e)
-                        result = f"tool error: {type(e).__name__}: {e}"
+                        raw_args = tc["function"].get("arguments")
+                        if isinstance(raw_args, dict):
+                            args = raw_args
+                        else:
+                            try:
+                                args = json.loads(raw_args or "{}")
+                            except (json.JSONDecodeError, TypeError):
+                                s = str(raw_args or "")
+                                i, j = s.find("{"), s.rfind("}")
+                                if 0 <= i < j:
+                                    try:
+                                        args = json.loads(s[i:j + 1])
+                                    except json.JSONDecodeError:
+                                        args = {}
+                        # 第七十九轮审计③：同轮去重 + 跨步缓存。a-13
+                        # 同轮 4 个一样的 GET /login、b-01 read_file 同
+                        # 文件 15 次——重放结果并告诉模型为什么。
+                        key = _call_key(name, args)
+                        if name in ("shell", "write_file"):
+                            # 靶场侧可能已变：缓存只到下一次改状态为止
+                            self._call_cache.clear()
+                        if key in step_seen:
+                            result = (f"duplicate of call #{step_seen[key]}"
+                                      " (same tool, same arguments) — not "
+                                      "re-run; vary something")
+                        elif key in self._call_cache:
+                            result = (self._call_cache[key] +
+                                      "\n[cached] identical call made "
+                                      "earlier this solve — replayed, not "
+                                      "re-run. Pick the next untried vector "
+                                      "instead.")
+                        else:
+                            try:
+                                result = self._dispatch(name, args, ch,
+                                                        messages)
+                            except Exception as e:  # noqa: BLE001
+                                # 工具异常绝不击穿 solve：转成文本结果喂回模型
+                                self.log.error("tool %s crashed: %s", name, e)
+                                result = f"tool error: {type(e).__name__}: {e}"
+                            if name != "report_flag":
+                                # 证据台账：report_flag 的裁决输出不回显旗，
+                                # 其余工具输出才是「原样出现过」的凭据
+                                self._evidence.append(str(result))
+                            if _cacheable(name, args):
+                                self._call_cache[key] = result
+                        step_seen[key] = idx + 1
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"call_{self.steps}"),
@@ -1010,6 +1143,10 @@ class Solver:
                     note = self._repeat_command_note(str(args.get("command", "")))
                     if note:
                         messages.append({"role": "user", "content": note})
+
+            # 第七十九轮审计④：步级埋点——200s 断档是网关慢还是工具
+            # 卡，一眼分清（运行日志可 grep "[step N timing]"）。
+            self._log_timing(self.steps, _t_llm0, _t_llm1, len(tool_calls))
 
             # stagnation nudge（信息增益判据：收割到新 flag 形状 token
             # 或 flag 被接受时重置——"无新信息立即换方向"纪律）。节流游标
@@ -1106,11 +1243,16 @@ class Solver:
         candidates = 0
         # 四轮 review P2-3：先按已学前缀放宽扫一遍（补 FLAG_RE 漏的真旗子）
         for m in self._prefix_harvest(result):
-            if m in self._harvested or len(self._harvested) >= 30:
+            if (m in self._harvested or len(self._harvested) >= 30
+                    or not _looks_like_flag(m)):
                 continue
             self._harvested.append(m)
             self._last_new_info_step = self.steps   # 新信息 = 停转计数器重置
         for m in FLAG_RE.findall(str(result)):
+            # 第七十九轮审计②：awk 输出 `1{print $2, $3}` 不再算候选
+            # （b-01 自动交了它，白烧一发提交）。
+            if not _looks_like_flag(m):
+                continue
             if m in self.flags_accepted or m in self.flags_rejected:
                 continue
             if m not in self._harvested and len(self._harvested) < 30:
@@ -1171,7 +1313,8 @@ class Solver:
                 tok = pre + "{" + mm.group(1) + "}"
                 # 只滤掉「平台已经判过错的」与重复项：前缀本来就是从已收旗
                 # 学来的，再拿 flags_accepted 滤一遍会把种子旗自己滤没。
-                if (tok not in self.flags_rejected and tok not in out):
+                if (_looks_like_flag(tok) and tok not in self.flags_rejected
+                        and tok not in out):
                     out.append(tok)
         return out[:8]
 
@@ -1247,11 +1390,13 @@ class Solver:
             if sent >= limit:
                 break
             if (tok in self.flags_accepted or tok in self.flags_rejected
-                    or tok in self._auto_submitted):
+                    or tok in self._auto_submitted
+                    or not _looks_like_flag(tok)):
                 continue
             self._auto_submitted.add(tok)
             try:
-                res = self._dispatch("report_flag", {"flag": tok}, ch)
+                res = self._dispatch("report_flag", {"flag": tok}, ch,
+                                     messages)
             except Exception as e:  # noqa: BLE001
                 self.log.error("hail-mary submit crashed for %s: %s", tok, e)
                 continue
@@ -1294,21 +1439,41 @@ class Solver:
             except Exception:                               # noqa: BLE001
                 pass
 
-    def _dispatch(self, name: str, args: dict, ch) -> str:
+    def _log_timing(self, step: int, t0: float, t1, n_tools: int) -> None:
+        """第七十九轮审计④：步级埋点（llm_ms / tools_ms / n_tools）。
+        t1 为 None = LLM 调用失败（网关超时之类）——llm_ms 照记、
+        tools_ms 记 0。给人看的，永不抛。"""
+        try:
+            now = time.time()
+            t_end = t1 if t1 is not None else now
+            self.log.info("[step %s timing] llm_ms=%d tools_ms=%d n_tools=%d",
+                          step, int((t_end - t0) * 1000),
+                          int((now - t_end) * 1000), n_tools)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _dispatch(self, name: str, args: dict, ch,
+                  messages: list | None = None) -> str:
         self._note_step(name, args)
         ex = self.ex
         s = self.code   # session 隔离键：并行 worker 下各题互不串味
         if name == "shell":
             return ex.shell(args.get("command", ""),
-                            timeout=int(args.get("timeout") or 120),
+                            timeout=int(args.get("timeout") or 60),
                             background=bool(args.get("background")),
                             session=s)
         if name == "bg_tail":
             return ex.bg_tail(args.get("job_id", ""), int(args.get("lines") or 50))
         if name == "http":
+            # 第七十九轮审计③：请求超时被本题剩余时间封顶——20s 的
+            # 请求不许压在快见底的预算上。
+            t_http = int(args.get("timeout") or 20)
+            if self._deadline_ts:
+                t_http = max(1, min(t_http,
+                                    int(self._deadline_ts - time.time())))
             return ex.http(method=args.get("method", "GET"), url=args.get("url", ""),
                            headers=args.get("headers"), body=args.get("body", ""),
-                           timeout=int(args.get("timeout") or 20),
+                           timeout=t_http,
                            follow_redirects=bool(args.get("follow_redirects", True)),
                            session=s)
         if name == "tcp":
@@ -1337,7 +1502,7 @@ class Solver:
                                 int(args.get("limit") or 5))
         if name == "python":
             return ex.python(str(args.get("code", "")),
-                             timeout=int(args.get("timeout") or 60),
+                             timeout=int(args.get("timeout") or 40),
                              session=s)
         if name == "dir_scan":
             return ex.dir_scan(str(args.get("url", "")),
@@ -1418,6 +1583,18 @@ class Solver:
             flag = str(args.get("flag", "")).strip()
             if not flag:
                 return "empty flag"
+            # 第七十九轮审计②证据门槛：旗必须在本 solve 的工具输出里
+            # 原样出现过——b-01 把 9 位哈希转写错照样交。门槛挡下：
+            # 回提示、不提交、driver 变体也不触发。messages 为空
+            # （测试/外部直调）不挡——门槛只管 solve 主线。
+            # 判据 = 证据台账（非 report_flag 的工具输出）：模型第 1 步
+            # 就 report_flag（台账还空着）不挡——hail-mary 直调与脚本化
+            # 测试同族；平台裁决仍是真值。
+            if self._evidence and not any(flag in t for t in self._evidence):
+                return ("[evidence gate] not submitted: this exact string "
+                        "never appeared in any tool output this solve. "
+                        "Re-run the command that produced it and copy the "
+                        "flag verbatim — guesses from memory burn a step.")
             # findings 模型：接了 on_finding 就把可选字段一起交上去（渗透版）；
             # 没接就走老两参回调（平台版），字段照旧被忽略。
             if ex.on_finding:

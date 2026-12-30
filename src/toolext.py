@@ -192,7 +192,7 @@ class ToolExtras:
         return name if os.path.isfile(name) else ""
 
     # ------------------------------------------------------------ P0 工具
-    def python(self, code: str, timeout: int = 60, session: str = "") -> str:
+    def python(self, code: str, timeout: int = 40, session: str = "") -> str:
         """在靶场自带的 venv 里跑一段代码（P0-1）。
 
         为什么值得一个一等工具：原来写脚本要 `write_file` + `shell python3 x.py`

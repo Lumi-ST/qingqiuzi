@@ -33,7 +33,9 @@ from toolext import ToolExtras
 
 MAX_OUTPUT = 24_000          # chars per tool result
 MAX_HTTP_BODY = 262_144     # bytes read from an HTTP response
-SHELL_DEFAULT_TIMEOUT = 120
+SHELL_DEFAULT_TIMEOUT = 60   # 第七十九轮审计③：120->60——一个挂住的请求
+                             # 不该吃掉两分钟步数预算（curl/wget 另自动补
+                             # -m 15，见 shell()）
 SHELL_MAX_TIMEOUT = 600
 REAP_INTERVAL_S = 30        # 后台任务周期性 reap 间隔（秒）
 BG_SHUTDOWN_GRACE_S = 5.0   # 优雅退出时等待后台任务 terminate 的宽限（秒）
@@ -408,6 +410,14 @@ class ToolExecutor(ToolExtras):
         command = (command or "").strip()
         if not command:
             return "(empty command)"
+        # 第七十九轮审计③：curl/wget 没带超时自动补 -m 15——一个挂住的
+        # 请求曾吃掉整个 shell 预算（连带整步）。只在第一个 curl/wget
+        # token 后面补；已出现 -m/--max-time 就不动。
+        if (re.search(r"\b(curl|wget)\b", command)
+                and not re.search(r"(?:^|\s)(?:--max-time|-m)(?:\s|=|$)",
+                                  command)):
+            _mc = re.search(r"\b(curl|wget)\b", command)
+            command = command[:_mc.end()] + " -m 15" + command[_mc.end():]
         cwd = self._cwd_for(session)
 
         # `cd <dir>` as a standalone command changes the persistent cwd.

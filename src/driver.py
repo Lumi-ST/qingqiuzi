@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import threading
 import time
 import traceback
@@ -33,7 +34,7 @@ from bench_client import (
 )
 from llm import LLMAuthError, LLMClient
 from tools import ToolExecutor
-from agent import Solver, TOOL_SCHEMAS, _clip
+from agent import Solver, TOOL_SCHEMAS, _clip, _looks_like_flag
 from knowledge import load_knowledge
 from config import Config
 
@@ -41,6 +42,12 @@ log = logging.getLogger("driver")
 
 CLEANUP_RESERVE_S = 120      # keep this much wall-clock for closing things
 SOLVER_GRACE_S = 120         # watchdog: solver 超出本题 deadline 后的宽限，超过即硬切断
+
+# 第七十九轮审计⑤：recovery 下限预算。实盘 budget_s 30/63/66/70/73——
+# 驾驶舱两条路线各跑一两分钟什么也做不了，白烧并发 token。低于此
+# 下限整个 recovery 跳过（fanout 与 solver2 都不跑），槽位留给趟次
+# 预算里的其他题。
+MIN_RECOVERY_BUDGET_S = 120.0
 
 # Auditor 种子协议（三视角 protocol 的第三视角）：recovery 二轮时注入，
 # 强制"从三账本里挑一个没试过的向量"而不是从头瞎逛
@@ -377,10 +384,10 @@ class Driver:
         """官方文档 §5.1：container_status ∈ pending/available/stop_pending/stopped，
         且【仅当 available 时 container_addr 才非空】。start 返回 200 后容器
         可能仍在启动（pending、地址为空）——轮询 challenges 列表直到拿到
-        可用地址，绝不把空地址/半启动靶场交给 solver。"""
+         可用地址，绝不把空地址/半启动靶场交给 solver。"""
         addrs = list(addrs or [])
         if addrs:
-            return addrs
+            return self._port_ready(code, addrs)
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             time.sleep(3)
@@ -398,11 +405,83 @@ class Driver:
             if st == "available" and ch.container_addr:
                 self.log_event("container_available", code=code,
                                addrs=list(ch.container_addr))
-                return list(ch.container_addr)
+                return self._port_ready(code, list(ch.container_addr))
             if st == "stopped":
                 self.log_event("container_stopped_early", code=code)
                 return []
         return []
+
+    # ------------------------------------------------------ port readiness
+    # 第七十九轮审计①：container_status=available 只代表容器起来了，
+    # 里面的服务可能还在启动。实盘：b-01 探针 status=200 但 b-02/b-03
+    # refused、target_probe 连吃 7 次 refused、recon 缩到 251 字符。
+    # 拿到地址后等端口真监听（1s 一轮 × 20s）再交给 solver。
+    @staticmethod
+    def _split_addr(addr: str):
+        """addr -> (host, [候选端口])。显式端口优先；裸地址试 80/443。"""
+        rest = addr.split("://", 1)[1] if "://" in str(addr) else str(addr)
+        rest = rest.split("/")[0]
+        if ":" in rest:
+            host, prt = rest.rsplit(":", 1)
+            try:
+                return host, [int(prt)]
+            except ValueError:
+                return rest, [80, 443]
+        return rest, [80, 443]
+
+    def _port_ready(self, code: str, addrs: list,
+                    timeout_s: float = 20.0) -> list:
+        """轮询全部地址的端口（1s 一轮，至多 timeout_s）：全部连上 =
+        就绪。一个都没就绪也照旧返回原地址——recon/solver 自有重试探活，
+        这一层只负责少把「半启动靶场」直接塞给模型。"""
+        addrs = list(addrs or [])
+        if not addrs:
+            return addrs
+        deadline = time.time() + timeout_s
+        passes = max(1, int(timeout_s))
+        pending = list(addrs)
+        for _ in range(passes):
+            pending = []
+            for a in addrs:
+                host, ports = self._split_addr(a)
+                ok = False
+                for p in ports:
+                    try:
+                        with socket.create_connection((host, p), timeout=1.0):
+                            ok = True
+                            break
+                    except OSError:
+                        continue
+                if not ok:
+                    pending.append(a)
+            if not pending:
+                self.log_event("ports_ready", code=code, addrs=list(addrs))
+                return addrs
+            if time.time() >= deadline:
+                break
+            time.sleep(1.0)
+        self.log_event("ports_not_ready", code=code, pending=pending)
+        return addrs
+
+    def _tcp_alive(self, host: str, port, timeout: float = 2.0,
+                   tries: int = 3) -> bool:
+        """端口上有没有活服务？用 executor.tcp 判（与 recon banner 探针
+        同一口径；测试替身脚本化响应同样适用）。connect error 全灭 = 死。"""
+        dead_prefixes = ("tcp connect error:", "(missing", "(bad port")
+        for i in range(max(1, int(tries))):
+            try:
+                out = str(self.executor.tcp(str(host), int(port), "",
+                                            timeout=max(2, int(timeout)),
+                                            session="__recon__") or "")
+            except Exception:  # noqa: BLE001
+                out = "tcp connect error: raised"
+            # 空应答 = 连上了但没说话（协议题常见无 banner）：算活。
+            # 只有 connect error / 坏参数才算死。
+            if not out.startswith(dead_prefixes):
+                return True
+            if i < tries - 1:
+                time.sleep(1.0)
+        return False
 
     # ------------------------------------------------------- flag pipeline
     def _report_flag(self, code: str, flag: str) -> dict:
@@ -447,6 +526,10 @@ class Driver:
             # 一致，学到的前缀比硬编码 "flag" 准。
             with self._lock:
                 _pref = list(self._accepted_flags)
+            # 第七十九轮审计②：只对通过校验的候选生成变体——awk 输出
+            # `1{print $2, $3}` 之类不再喷大小写变体（b-01：1 误判变 3 fail）。
+            if not _looks_like_flag(flag):
+                return verdict
             for vf in _flag_norm_variants(flag, _pref):
                 if (code, vf) in self._variant_tried:
                     continue
@@ -549,10 +632,12 @@ class Driver:
         return ""
 
     def _hint_frac(self, ch) -> float:
-        """专家 review #9：hint 卡壳阈值按难度倾斜——hard 题更早取 hint
-        （外部输入对难题最值钱），easy/medium 顺延。"""
-        return {"hard": 0.25, "medium": 0.4}.get(
-            (ch.difficulty or "").lower(), 0.55)
+        """专家 review #9 + 第七十九轮审计⑤：hint 卡壳阈值按难度倾斜——
+        hard 题更早取 hint（外部输入对难题最值钱），easy/medium 顺延。
+        第七十九轮收紧：19min 实盘注入 3 次 hint（a-06/a-11/a-18
+        step 22）——hint 扣分，阈值整体后移，留给真卡壳。"""
+        return {"hard": 0.4, "medium": 0.6}.get(
+            (ch.difficulty or "").lower(), 0.75)
 
     # ------------------------------------------------------------- scheduling
     def _priority(self, ch) -> tuple:
@@ -927,16 +1012,32 @@ class Driver:
             elif port:
                 # 缺陷 #15：非 HTTP 端口 = 协议题——curl 白烧，一次 banner
                 # 抓取 + 直接指路 tcp 工具。
-                note = (f"## Port {port} is NOT HTTP — protocol challenge. "
-                        f"Use the tcp tool (same session stays connected): "
-                        f"send empty/HELP first, read the banner, then probe "
-                        f"commands turn by turn.\n")
-                m = re.search(r"--- text ---\n(.*?)\n--- hex ---",
-                              banner or "", re.S)
-                grab = (m.group(1).strip() if m else "")
-                if grab:
-                    note += "Banner: " + _clip(grab, 400)
-                parts.append(note + tag)
+                # 第七十九轮审计①：先问「端口上有没有活物」——b-01/b-02/
+                # b-03 首轮 refused 全是「服务没起来」，不是「协议题」。
+                # 端口活口才下协议结论；没活口标未就绪，让模型稍后重试。
+                # banner 探针上面已经连上（非 connect-error 输出，含空
+                # 应答——协议题常见连上不说话）就不再复测——只有探针
+                # 拿到 connect error 才重试探活（区分慢启动与真死）。
+                banner_connected = not banner.startswith("tcp connect error:")
+                if not banner_connected and not self._tcp_alive(
+                        host, port, timeout=2.0, tries=3):
+                    parts.append(
+                        f"## Service not ready on port {port}" + tag +
+                        " — connection refused/timeout after retries; the "
+                        "container may still be booting. Do NOT conclude "
+                        "protocol yet: retry `nc -z <host> <port>` or the "
+                        "tcp tool in a few steps.\n")
+                else:
+                    note = (f"## Port {port} is NOT HTTP — protocol challenge. "
+                            f"Use the tcp tool (same session stays connected): "
+                            f"send empty/HELP first, read the banner, then "
+                            f"probe commands turn by turn.\n")
+                    m = re.search(r"--- text ---\n(.*?)\n--- hex ---",
+                                  banner or "", re.S)
+                    grab = (m.group(1).strip() if m else "")
+                    if grab:
+                        note += "Banner: " + _clip(grab, 400)
+                    parts.append(note + tag)
         # 目标摘要进 parts（模型看）+ 进 facts（cve_match 的 {target} 用）
         parts.insert(0, target_line)
         facts.insert(0, target_line)
@@ -1331,8 +1432,15 @@ class Driver:
             recover_budget = max(recover_budget, extra)
         # not self._stop：收到平台 stop 信号后不再进 recovery/驾驶舱——
         # 收尾时间要留给 close 在飞容器 + 落盘，而不是再开一轮攻击。
-        if (outcome["status"] != "solved" and recover_budget > 0
-                and self.time_left() > 120 and not self._stop):
+        _recover_ok = (outcome["status"] != "solved" and recover_budget > 0
+                       and self.time_left() > 120 and not self._stop)
+        # 第七十九轮审计⑤：recover_budget < 120s 不 fanout 也不 solver2——
+        # 两条路线各打一两分钟等于没打，白烧并发 token。
+        if _recover_ok and recover_budget < MIN_RECOVERY_BUDGET_S:
+            self.log_event("recovery_skipped_small_budget", code=code,
+                           budget_s=round(recover_budget))
+            _recover_ok = False
+        if _recover_ok:
             if (stalled_early and not outcome["flags"]
                     and self.cfg.skip_recovery_on_stall):
                 # 四轮 review P0-1：早停 + 零旗 = 模型自己承认没线索，不等于

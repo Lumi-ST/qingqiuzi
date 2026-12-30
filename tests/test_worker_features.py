@@ -256,9 +256,11 @@ class AdaptiveHint(unittest.TestCase):
         hard = Challenge(unique_code="h", flag_count=1, difficulty="hard")
         med = Challenge(unique_code="m", flag_count=1, difficulty="medium")
         easy = Challenge(unique_code="e", flag_count=1, difficulty="easy")
-        self.assertEqual(Driver._hint_frac(None, hard), 0.25)
-        self.assertEqual(Driver._hint_frac(None, med), 0.4)
-        self.assertEqual(Driver._hint_frac(None, easy), 0.55)
+        # 第七十九轮审计⑤收紧：0.25/0.4/0.55 -> 0.4/0.6/0.75
+        # （19min 实盘注入 3 次 hint，hint 扣分，阈值整体后移）。
+        self.assertEqual(Driver._hint_frac(None, hard), 0.4)
+        self.assertEqual(Driver._hint_frac(None, med), 0.6)
+        self.assertEqual(Driver._hint_frac(None, easy), 0.75)
 
     def test_hard_fetches_hint_earlier(self):
         # 行为级钉住：hard（hint_frac=0.25）比默认（0.4）更早取 hint。
