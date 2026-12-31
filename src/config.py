@@ -132,6 +132,14 @@ class Config:
     # 一半题连开都开不起来。零旗重打按 zero_retry_min 起步。
     zero_retry_min: int = 10
     deep_steps_cap: int = 150             # 深挖趟单题步数上限（按预算放大）
+    # --- 第八十二轮审计：收尾专项 + 多旗题首攻重炮 ---
+    # 收尾专项（sprint）：剩余预算的最后 N 分钟只排 partial 题（已落旗未
+    # 集齐），零旗题不再分预算——每补一面旗都是纯收益。0 = 关闭。
+    sprint_min: int = 15
+    # 多旗题重炮：flag_count>=3 的题（b-01/02/03 = 4200 分最亏）从**首攻**
+    # 第一步就用升级模型，不等 hard 才触发。与 escalate_on_hard 并列、互不
+    # 覆盖（升级模型为空时两者都零后悔落回退链）。
+    escalate_on_multi: bool = True
     # 靶场没坏（容器还在跑 / 探针没失败）时，零旗不再强制 close→start。
     # 原来只要 status != solved 就重启，把 shell / 会话 / 已试凭据全清空——
     # 刚拿到 shell 还没 dump 的题最亏。
@@ -203,6 +211,9 @@ class Config:
             partial_budget_mult=_env_float("AGENT_PARTIAL_BUDGET_MULT", 1.5),
             zero_retry_min=_env_int("AGENT_ZERO_RETRY_MIN", 10),
             deep_steps_cap=_env_int("AGENT_DEEP_STEPS_CAP", 150),
+            sprint_min=_env_int("AGENT_SPRINT_MIN", 15),
+            escalate_on_multi=_env("AGENT_ESCALATE_ON_MULTI", "1").lower()
+            not in ("0", "false", "no"),
             skip_recovery_on_stall=_env("AGENT_SKIP_RECOVERY_ON_STALL", "")
             .lower() not in ("0", "false", "no"),
             http_verify=_env("AGENT_HTTP_VERIFY", "").lower()
@@ -266,6 +277,10 @@ class Config:
         # 零旗重打下限不该高过深挖上限（否则 lo > hi 会拿到 hi 之前的怪值）
         if self.zero_retry_min < 1:
             self.zero_retry_min = 1
+        if self.sprint_min < 0:
+            self.sprint_min = 0
+        if self.sprint_min > self.total_minutes:
+            self.sprint_min = self.total_minutes
         if self.deep_steps_cap < self.max_steps_per_challenge:
             self.deep_steps_cap = self.max_steps_per_challenge
         # 专家 review（二轮）小项 b：AGENT_MODELS 漏配不进 problems——driver

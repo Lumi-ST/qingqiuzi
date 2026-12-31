@@ -36,6 +36,16 @@
   双后缀 `x.php.jpg` + `.user.ini`/`.htaccess` 改解析规则 → content-type 伪装 +
   **GIF89a 魔术字节** → 传完拿**回显路径二次验证**(响应回显保存路径 = 打中，
   直接去那里取)。
+- **上传链 SOP**(a-* upload.php/sdk.php 类)：**web_forms** 看 file 字段与
+  MIME/扩展名约束 → `http(files=...)` 或 `curl -F "file=@x.php"` 真发 →
+  被拒按上面绕过清单**逐项试**(每换一项只改一项，别同时改) → 传完必做
+  **二次 GET 回显保存路径**验证解析(200 且内容变了 = 打中)；响应不回显路径
+  就 dir_scan 挖上传目录(uploads/、files/、tmp/)找落盘文件。
+- **AI/ML 服务 SOP**(c-02/c-04/c-05 类)：Gradio **7860** / MLflow **5005** /
+  Jupyter **8888** / Ollama **11434** / Langflow·Ray **8080** 端口先认组件 →
+  **cve_match**(组件指纹直达 payload，见 AI/数据组件段) → 未授权 API 端点是
+  金矿(/api/、/interfaces/、/mlflow/plugins、/run/) → 文件读组件
+  (Gradio component_server、`?path=` 参数)直接 **lfi_probe** 一发。
 - **协议题 SOP**(f1/f2 教训)：banner → `HELP`/`LIST`/`STATUS`/空行枚举 →
   字段边界摸清(分隔符/长度/换行语义) → **pwntools 写循环批量打**，别手敲。
 - **二进制题** → **bin_triage**(类型/保护/符号/字符串/ROP 一次出)；

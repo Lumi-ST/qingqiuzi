@@ -768,6 +768,11 @@ class Solver:
         self.auto_submits = 0
         self.flags_accepted: list[str] = []
         self.flags_rejected: list[str] = []
+        # 第八十二轮审计·自报诊断：每工具调用计数 + 失败提交计数 +
+        # hint 是否用过——进 report，driver 的 stdout 摘要行与 summary
+        # 聚合都读它们（沙箱日志拿不到时也能判读工具使用面）。
+        self.tool_calls: dict = {}
+        self.fail_submits = 0
         self._flags_baseline = 0   # 跨 solve 旗子基线（solve() 开头快照）
         self.steps = 0
         self._last_new_info_step = 0
@@ -950,6 +955,9 @@ class Solver:
         self.steps = 0
         self.flags_accepted = []
         self.flags_rejected = []
+        # 第八十二轮：诊断计数每次 solve 重置（同一 Solver 复跑不串账）
+        self.tool_calls = {}
+        self.fail_submits = 0
         # 专家 review #1：跨 solve 的旗子基线——本次 solve 开始前平台已收
         # 的旗数（correct_flag_count）。停旗/推退判据 = 基线 + 本次接受，
         # 不依赖 driver 在 solve 内刷新 ch（测试的 fake ex 也不刷新）。
@@ -1104,6 +1112,8 @@ class Solver:
                 # （常见于网关降级/纯文本习惯的模型）——替它执行，别空手关闭
                 fence = _extract_code_fence(resp.get("content") or "")
                 if fence:
+                    self.tool_calls["shell"] = (
+                        self.tool_calls.get("shell", 0) + 1)
                     out = self.ex.shell(fence, timeout=60, session=self.code)
                     self._evidence.append(str(out))
                     self._log_timing(self.steps, _t_llm0, _t_llm1, 1)
@@ -1215,6 +1225,11 @@ class Solver:
                                       "re-run. Pick the next untried vector "
                                       "instead.")
                         else:
+                            # 第八十二轮：每工具调用计数（含 report_flag 与
+                            # unknown——判读「模型到底在用什么」要全口径）
+                            if name:
+                                self.tool_calls[name] = (
+                                    self.tool_calls.get(name, 0) + 1)
                             try:
                                 result = self._dispatch(name, args, ch,
                                                         messages)
@@ -1279,6 +1294,10 @@ class Solver:
             "llm_down": llm_down,
             "auto_submits": self.auto_submits,
             "stopped_early": stopped_early,
+            # 第八十二轮审计·自报诊断
+            "tools_used": dict(self.tool_calls),
+            "fail_submits": self.fail_submits,
+            "hint_used": self._hint_fetched,
         }
 
     # ------------------------------------------------------------------
@@ -1742,6 +1761,7 @@ class Solver:
             # 就 report_flag（台账还空着）不挡——hail-mary 直调与脚本化
             # 测试同族；平台裁决仍是真值。
             if self._evidence and not any(flag in t for t in self._evidence):
+                self.fail_submits += 1
                 return ("[evidence gate] not submitted: this exact string "
                         "never appeared in any tool output this solve. "
                         "Re-run the command that produced it and copy the "
@@ -1778,6 +1798,7 @@ class Solver:
                 elif verdict.get("dry_run"):
                     pass
                 elif verdict.get("error") is None:
+                    self.fail_submits += 1
                     if flag not in self.flags_rejected:
                         self.flags_rejected.append(flag)
             return json.dumps(verdict, ensure_ascii=False) if isinstance(verdict, dict) else str(verdict)
