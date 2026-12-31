@@ -43,6 +43,8 @@ TOOL_PLAIN = {
     "web_forms":    "解析页面表单：有哪些字段、提交到哪、怎么提交",
     "bin_triage":   "二进制分诊：文件类型、保护、符号、字符串、ROP 一次看全",
     "ssrf_meta":    "SSRF 探针：让靶子替自己取云元数据，看掉出什么来",
+    "sqli_probe":   "轻量 SQL 注入探针：报错/布尔/时间盲注三发见分晓",
+    "proto_sweep":  "自定义 TCP 服务分诊：banner + 探词表，看它答什么话",
     "report_flag":  "把挖到的东西交上去，看平台怎么判",
 }
 

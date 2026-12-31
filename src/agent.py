@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import urllib.parse
 import time
 
 from llm import LLMAuthError
@@ -143,6 +144,13 @@ TOOL_SCHEMAS = [
                     "url": {"type": "string"},
                     "headers": {"type": "object"},
                     "body": {"type": "string"},
+                    "files": {"type": "object",
+                              "description": ("Multipart upload fields: "
+                                              "{name: \"content\"} for plain "
+                                              "fields or {name: [filename, "
+                                              "content, mime]} for files. "
+                                              "Takes priority over body — "
+                                              "the upload-bypass way.")},
                     "timeout": {"type": "integer"},
                     "follow_redirects": {"type": "boolean"},
                 },
@@ -610,6 +618,53 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "sqli_probe",
+            "description": ("Lightweight SQL-injection probe on a URL — "
+                            "error-based (quote a param, watch for syntax "
+                            "errors), boolean-based (OR 1=1 vs OR 1=2 body "
+                            "diff), time-based (SLEEP/pg_sleep). One call, "
+                            "~4 shots per param, zero setup. Fire it at every "
+                            "id/cat/q/search/page-ish param BEFORE reaching "
+                            "for sqlmap; on a hit, sqlmap_scan finishes the "
+                            "job."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "param": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "proto_sweep",
+            "description": ("First-round triage of a custom TCP service "
+                            "(protocol challenges: echo servers, line "
+                            "protocols, banners). Reads the banner, then "
+                            "fires HELP/LIST/STATUS/INFO/VERSION/GET/PUT/"
+                            "AUTH/PING plus empty/long/short lines, recording "
+                            "each probe's reply and summarising which words "
+                            "the service answers. Use it instead of blind "
+                            "tcp poking — then continue with tcp (same "
+                            "session) on the words that answered."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["host", "port"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "report_flag",
             "description": ("Submit a CANDIDATE flag for the current challenge. The platform judges it; "
                             "you get the verdict back (correct/awarded, or wrong/duplicate). "
@@ -773,6 +828,8 @@ class Solver:
         # 聚合都读它们（沙箱日志拿不到时也能判读工具使用面）。
         self.tool_calls: dict = {}
         self.fail_submits = 0
+        # 第八十三轮审计：solver 内钩子的「每 URL 一次」去重集。
+        self._auto_probed_urls: set = set()
         self._flags_baseline = 0   # 跨 solve 旗子基线（solve() 开头快照）
         self.steps = 0
         self._last_new_info_step = 0
@@ -958,6 +1015,7 @@ class Solver:
         # 第八十二轮：诊断计数每次 solve 重置（同一 Solver 复跑不串账）
         self.tool_calls = {}
         self.fail_submits = 0
+        self._auto_probed_urls = set()
         # 专家 review #1：跨 solve 的旗子基线——本次 solve 开始前平台已收
         # 的旗数（correct_flag_count）。停旗/推退判据 = 基线 + 本次接受，
         # 不依赖 driver 在 solve 内刷新 ch（测试的 fake ex 也不刷新）。
@@ -1589,6 +1647,76 @@ class Solver:
         except Exception:                                   # noqa: BLE001
             pass
 
+    # 第八十三轮审计：钩子探针白名单（与 driver._auto_web_probes 同口径，
+    # 各留各的副本——agent 不 import driver，成环更便宜的是复制）。
+    _HOOK_SSRF = frozenset(("url", "uri", "target", "dest", "callback",
+                            "redirect", "webhook", "src", "source", "link"))
+    _HOOK_LFI = frozenset(("path", "file", "page", "dir", "lang", "doc",
+                           "folder", "template", "php_path", "include",
+                           "loc", "show", "site", "pg", "view", "content",
+                           "f", "p", "d", "l"))
+    _HOOK_SQTI = frozenset(("id", "q", "search", "keyword", "name", "item",
+                            "pid", "user", "sort"))
+
+    def _auto_probe_hook(self, url: str, session: str, body: str) -> str:
+        """模型 GET 到带白名单参数的 URL / 响应含 <form> -> 对应探针自动
+        跑一次（每 URL 一次）并把结果追加进同一步的工具输出。模型刚做完
+        「选这个 URL」的决策，探针结果恰好在此刻最需要——比 recon 一把
+        梭覆盖大得多，也不花额外 LLM 回合。
+        """
+        url = (url or "").strip()
+        if not url or "://" not in url:
+            return ""
+        ex = self.ex
+        out: list = []
+        try:
+            qs = urllib.parse.urlsplit(url).query
+            params = list(dict.fromkeys(
+                k.lower() for k, _ in
+                urllib.parse.parse_qsl(qs, keep_blank_values=True)))
+        except ValueError:
+            params = []
+        # <form> -> web_forms（最优先：表单是提交面）
+        if re.search(r"<form[\s>]", body or "", re.I):
+            key = (url, "forms")
+            if key not in self._auto_probed_urls:
+                self._auto_probed_urls.add(key)
+                try:
+                    r = ex.web_forms(url, timeout=6, session=session)
+                    if r and "no <form>" not in r:
+                        out.append("\n\n[auto:web_forms — fired for you "
+                                   "on this URL]\n" + _clip(r, 500))
+                except Exception:                           # noqa: BLE001
+                    pass
+        # 参数类探针：ssrf 类 > lfi 类 > sqli 类（各至多一发）
+        kind = ""
+        if any(k in self._HOOK_SSRF for k in params):
+            kind = "ssrf"
+        elif any(k in self._HOOK_LFI for k in params):
+            kind = "lfi"
+        elif any(k in self._HOOK_SQTI for k in params):
+            kind = "sqli"
+        if kind:
+            key = (url, kind)
+            if key not in self._auto_probed_urls:
+                self._auto_probed_urls.add(key)
+                try:
+                    if kind == "ssrf":
+                        r = ex.ssrf_meta(url, timeout=6, session=session)
+                        tag, skip = "ssrf_meta", "no metadata hit"
+                    elif kind == "lfi":
+                        r = ex.lfi_probe(url, timeout=6, session=session)
+                        tag, skip = "lfi_probe", "no hit"
+                    else:
+                        r = ex.sqli_probe(url, timeout=6, session=session)
+                        tag, skip = "sqli_probe", "no injection shape"
+                    if r and skip not in r:
+                        out.append(f"\n\n[auto:{tag} — fired for you on "
+                                   f"this URL]\n" + _clip(r, 500))
+                except Exception:                           # noqa: BLE001
+                    pass
+        return "".join(out)
+
     def _dispatch(self, name: str, args: dict, ch,
                   messages: list | None = None) -> str:
         self._note_step(name, args)
@@ -1612,12 +1740,22 @@ class Solver:
             t_http = int(args.get("timeout") or 20)
             if self._deadline_ts:
                 t_http = max(1, min(t_http,
-                                    int(self._deadline_ts - time.time())))
-            return ex.http(method=args.get("method", "GET"), url=args.get("url", ""),
-                           headers=args.get("headers"), body=args.get("body", ""),
-                           timeout=t_http,
-                           follow_redirects=bool(args.get("follow_redirects", True)),
-                           session=s)
+                                     int(self._deadline_ts - time.time())))
+            res = ex.http(method=args.get("method", "GET"),
+                          url=args.get("url", ""),
+                          headers=args.get("headers"),
+                          body=args.get("body", ""),
+                          timeout=t_http,
+                          follow_redirects=bool(args.get("follow_redirects", True)),
+                          session=s,
+                          files=args.get("files") or None)
+            # 第八十三轮审计：solver 内钩子——模型 GET 到带白名单参数的
+            # URL / 响应含 <form> 时，对应探针自动跑一次（每 URL 一次），
+            # 结果追加在同一步的工具输出里。比只靠 recon 覆盖大得多。
+            if str(args.get("method", "GET")).upper() == "GET":
+                res = (res or "") + self._auto_probe_hook(
+                    str(args.get("url", "")), s, res or "")
+            return res
         if name == "tcp":
             return ex.tcp(str(args.get("host", "")), args.get("port"),
                           str(args.get("payload", "")),
@@ -1737,6 +1875,18 @@ class Solver:
             if self._deadline_ts:
                 t_wf = max(1, min(t_wf, int(self._deadline_ts - time.time())))
             return ex.web_forms(str(args.get("url", "")), timeout=t_wf, session=s)
+        if name == "sqli_probe":
+            t_sq = int(args.get("timeout") or 8)
+            if self._deadline_ts:
+                t_sq = max(1, min(t_sq, int(self._deadline_ts - time.time())))
+            return ex.sqli_probe(str(args.get("url", "")),
+                                 str(args.get("param", "")),
+                                 timeout=t_sq, session=s)
+        if name == "proto_sweep":
+            return ex.proto_sweep(str(args.get("host", "")),
+                                  args.get("port"),
+                                  timeout=int(args.get("timeout") or 8),
+                                  session=s)
         if name == "bin_triage":
             t_bt = int(args.get("timeout") or 40)
             if self._deadline_ts:

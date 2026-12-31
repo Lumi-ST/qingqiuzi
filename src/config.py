@@ -136,6 +136,9 @@ class Config:
     # 收尾专项（sprint）：剩余预算的最后 N 分钟只排 partial 题（已落旗未
     # 集齐），零旗题不再分预算——每补一面旗都是纯收益。0 = 关闭。
     sprint_min: int = 15
+    # 自动触发层总预算（秒）：recon 里 lfi_probe/web_forms/ssrf_meta/
+    # sqli_probe 整段封顶——旧版最坏 3-4min，quick pass 被挤爆。
+    auto_probe_budget_s: int = 40
     # 多旗题重炮：flag_count>=3 的题（b-01/02/03 = 4200 分最亏）从**首攻**
     # 第一步就用升级模型，不等 hard 才触发。与 escalate_on_hard 并列、互不
     # 覆盖（升级模型为空时两者都零后悔落回退链）。
@@ -212,6 +215,7 @@ class Config:
             zero_retry_min=_env_int("AGENT_ZERO_RETRY_MIN", 10),
             deep_steps_cap=_env_int("AGENT_DEEP_STEPS_CAP", 150),
             sprint_min=_env_int("AGENT_SPRINT_MIN", 15),
+            auto_probe_budget_s=_env_int("AGENT_AUTO_PROBE_BUDGET_S", 40),
             escalate_on_multi=_env("AGENT_ESCALATE_ON_MULTI", "1").lower()
             not in ("0", "false", "no"),
             skip_recovery_on_stall=_env("AGENT_SKIP_RECOVERY_ON_STALL", "")
@@ -281,6 +285,10 @@ class Config:
             self.sprint_min = 0
         if self.sprint_min > self.total_minutes:
             self.sprint_min = self.total_minutes
+        if self.auto_probe_budget_s < 5:
+            self.auto_probe_budget_s = 5
+        if self.auto_probe_budget_s > 300:
+            self.auto_probe_budget_s = 300
         if self.deep_steps_cap < self.max_steps_per_challenge:
             self.deep_steps_cap = self.max_steps_per_challenge
         # 专家 review（二轮）小项 b：AGENT_MODELS 漏配不进 problems——driver

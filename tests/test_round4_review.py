@@ -675,7 +675,8 @@ class NucleiAutoRun(unittest.TestCase):
                 return "HTTP/1.1 200 OK\r\nServer: nginx\r\n"
             if "head -c 500" in command:
                 return "<html>x</html>"
-            if command.startswith("timeout 60 nuclei"):
+            # 第八十三轮：timeout 收到 30s（预算纪律）——钉意图不钉数字。
+            if "nuclei -u" in command:
                 return "[CVE-2021-43798] grafana: file read\n"
             return ""
 
@@ -706,11 +707,14 @@ class NucleiAutoRun(unittest.TestCase):
                 out = drv._auto_recon(["http://demo-host:8080"], "cN")
         finally:
             pass
-        nu = [c for c in ex.shell_calls if c.startswith("timeout 60 nuclei")]
+        # 第八十三轮：nuclei 块按地址遍历 + timeout 收到 30s（自动探针
+        # 总预算纪律）——钉子改钉意图「匹配模板真跑了」，不钉 timeout 数。
+        nu = [c for c in ex.shell_calls if "nuclei -u" in c]
         self.assertEqual(len(nu), 1, ex.shell_calls)
         self.assertIn("-u http://demo-host:8080", nu[0])
         self.assertIn(tpl, nu[0])
-        self.assertIn("nuclei scan (auto-run on 1 matched templates)", out)
+        # 第八十三轮：标签带地址（多地址题逐个扫）——钉前缀不钉括号。
+        self.assertIn("nuclei scan (auto-run on 1 matched templates", out)
 
     def test_missing_template_is_skipped(self):
         work = tempfile.mkdtemp(prefix="tsec-r4-nu2-")
@@ -723,7 +727,7 @@ class NucleiAutoRun(unittest.TestCase):
                         if n == "nuclei" else None):
             drv._auto_recon(["http://demo-host:8080"], "cN2")
         self.assertEqual([c for c in ex.shell_calls
-                          if c.startswith("timeout 60 nuclei")], [])
+                          if "nuclei -u" in c], [])
 
 
 # ------------------------------------------------------- P2-2 knowledge 打分

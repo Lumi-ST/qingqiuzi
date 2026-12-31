@@ -27,6 +27,7 @@ import socket
 import threading
 import time
 import traceback
+import urllib.parse
 
 from bench_client import (
     TSecClient, BenchError, TaskNotFound, ChallengeNotFound, InvalidState,
@@ -262,6 +263,11 @@ class Driver:
         # 互相覆盖，只有最后一个 unique_code 匹配、写回时有时无 → 多旗状态
         # 判定随机化。改成按 code 索引：各 worker 各写各键，无竞态。
         self._active_chs: dict = {}
+        # 第八十三轮审计：recon 元数据（recon_ms / auto_ran）——进
+        # outcome、stdout 摘要行、summary 聚合（「时间花在哪」）。
+        self._recon_meta: dict = {}
+        # 第八十三轮审计：收尾窗口从 results 重建 partial 队列只做一次。
+        self._sprint_built = False
         # 槽位治理：start 成功但未成功 close 的 code（close 失败会泄漏活跃槽位，
         # 平台上限 3 道；槽位满时先回收这些泄漏容器再重试 start）
         self._leaked: set = set()
@@ -755,6 +761,60 @@ class Driver:
         remain = max(0, total - landed)
         return (remain, -landed, -ch.total_score, ch.unique_code)
 
+    def _sprint_partials(self) -> list:
+        """收尾窗口的弹药库：results 里落了旗、没解出、没到尝试上限的题。
+        第八十三轮审计——partial 可能已被本趟弹出队列（打过了），此时
+        _sprint_active 只盯队列会整段空转；这里从 results 重建。
+        Challenge 对象取 _active_chs（没在里面的跳过）。"""
+        out = []
+        with self._lock:
+            res = dict(self.results)
+            achs = dict(self._active_chs)
+            attempts = dict(self._attempts)
+            in_flight = set(self._in_flight)
+        for code_, r in res.items():
+            if not (r.get("flags") or []) or r.get("status") == "solved":
+                continue
+            if code_ in in_flight:
+                continue          # 别的 worker 正在打——别双开（close 竞态）
+            ch = achs.get(code_)
+            if ch is None:
+                continue
+            total = int(getattr(ch, "flag_count", 0) or 0)
+            if total and self._landed_total(code_, ch) >= total:
+                continue
+            if attempts.get(code_, 0) >= self._attempt_cap(code_):
+                continue
+            out.append(ch)
+        return out
+
+    def _challenge_deadline(self, budget: float) -> float:
+        """第八十三轮审计：单题预算被全局 deadline 夹住——budget 有
+        20/30min 下限，但收尾窗口只剩 15min 时 partial 题不许跑过平台
+        Kill 点（否则 close 来不及、旗被连锅端）。"""
+        return min(time.time() + budget,
+                   self.deadline_ts - CLEANUP_RESERVE_S)
+
+    @staticmethod
+    def _stop_reason_for(outcome: dict) -> str:
+        """每题停机原因（第八十三轮审计）：solved / partial / timeout /
+        solver_crash / start_failed / no_info（早停）/ stall（跑满没线索）。
+        summary 聚合它——「收尾为什么空转、时间花在哪」不再靠猜。"""
+        st = outcome.get("status")
+        if st == "solved":
+            return "solved"
+        if st == "timeout":
+            return "timeout"
+        if st == "solver_crash":
+            return "solver_crash"
+        if st == "start_failed":
+            return "start_failed"
+        if outcome.get("flags"):
+            return "partial"
+        if outcome.get("stopped_early"):
+            return "no_info"
+        return "stall"
+
     def _landed_total(self, code: str, ch) -> int:
         """本题**已受理旗总数**（跨趟并集口径），用来跟 ch.flag_count 比。
 
@@ -956,6 +1016,7 @@ class Driver:
         全部 try/except 包裹：任何一步失败都不拖垮 solve。"""
         if not addrs:
             return ""
+        _t_recon = time.time()
         # 四轮 review P1-3②：缓存只按 code 键——pass2 换了新容器/新地址
         # 会复用上一台的侦察结论，等于拿旧靶场的地图打新靶场。键里带地址
         # 摘要：地址没变就照旧命中，变了就重探。
@@ -968,6 +1029,14 @@ class Driver:
                 with open(cache, encoding="utf-8", newline="") as fh:
                     cached = fh.read()
                 if cached.strip():
+                    # 第八十三轮：缓存命中也认 meta——否则重排趟的
+                    # summary recon_ms/auto_ran 随机缺失。
+                    try:
+                        with open(cache + ".json", encoding="utf-8") as _mfh:
+                            self._recon_meta[code] = json.load(_mfh)
+                    except (OSError, ValueError):
+                        self._recon_meta[code] = {"recon_ms": 0,
+                                                  "auto_ran": []}
                     return cached
             except OSError:
                 pass
@@ -1149,23 +1218,26 @@ class Driver:
                                      r"^\s+template:\s*(\S+)", hit, re.M)]
                     tpls = [t for t in dict.fromkeys(tpls)
                             if os.path.isfile(t)][:4]
+                    # 第八十三轮审计：多地址题（c-01 的 10086+22、
+                    # c-04 的 8080+5005）——逐个地址扫，封顶 2 个。
                     if tpls and addrs and shutil.which("nuclei"):
-                        tgt = addrs[0]
-                        base = tgt if "://" in tgt else f"http://{tgt}"
-                        cmd = ("timeout 60 nuclei -u " + base
-                               + " -silent -nc -nl -timeout 5"
-                               + "".join(" -t " + t for t in tpls))
-                        scan = _run(cmd, 75)
-                        if scan:
-                            parts.append(
-                                f"## nuclei scan (auto-run on {len(tpls)} "
-                                f"matched templates)\n" + _clip(scan, 700))
+                        for _tgt in addrs[:2]:
+                            base = (_tgt if "://" in _tgt
+                                    else f"http://{_tgt}")
+                            cmd = ("timeout 30 nuclei -u " + base
+                                   + " -silent -nc -nl -timeout 5"
+                                   + "".join(" -t " + t for t in tpls))
+                            scan = _run(cmd, 40)
+                            if scan:
+                                parts.append(
+                                    f"## nuclei scan (auto-run on "
+                                    f"{len(tpls)} matched templates, "
+                                    f"{_tgt})\n" + _clip(scan, 700))
                     # 第八十二轮审计：命中即 cve_probe 真发——cve_match 只出
                     # 文字，弱模型经常看完不执行；这里把 payload 直接打出去。
-                    _tgt0 = addrs[0] if addrs else ""
-                    _base0 = ((_tgt0 if "://" in _tgt0
-                               else f"http://{_tgt0}") if _tgt0 else "")
-                    if _base0:
+                    for _tgt in (addrs or [])[:2]:
+                        _base0 = (_tgt if "://" in _tgt
+                                  else f"http://{_tgt}")
                         try:
                             probe = self.executor.cve_probe(
                                 text="\n".join(facts), target=_base0,
@@ -1173,7 +1245,7 @@ class Driver:
                             if (probe and "unavailable" not in probe
                                     and "no fingerprint" not in probe):
                                 parts.append("## cve_probe (auto-fired "
-                                             "payloads)\n"
+                                             f"payloads, {_tgt})\n"
                                              + _clip(probe, 700))
                                 auto_ran.append("cve_probe")
                         except Exception:  # noqa: BLE001
@@ -1199,7 +1271,8 @@ class Driver:
             parts.insert(
                 1,
                 "## Auto-probes already run (results below)\n"
-                "lfi_probe / web_forms / cve_probe were fired for you "
+                "lfi_probe / web_forms / ssrf_meta / sqli_probe / cve_probe "
+                "were fired for you "
                 "automatically — USE their results directly and make "
                 "exploitation decisions; do NOT re-run the same probes "
                 "from scratch.")
@@ -1210,58 +1283,152 @@ class Driver:
                                        f"recon_{code}_{_akey}.md"), "w",
                           encoding="utf-8", newline="") as fh:
                     fh.write(text)
+                # 第八十三轮：recon 元数据随缓存落盘（命中时认账）。
+                with open(os.path.join(self.executor.workdir,
+                                       f"recon_{code}_{_akey}.md.json"),
+                          "w", encoding="utf-8") as mfh:
+                    json.dump({"recon_ms": int((time.time() - _t_recon) * 1000),
+                               "auto_ran": list(auto_ran)}, mfh)
             except OSError:
                 pass
+        if code:
+            self._recon_meta[code] = {
+                "recon_ms": int((time.time() - _t_recon) * 1000),
+                "auto_ran": list(auto_ran)}
         return text
 
-    # 带参 URL 触发 lfi_probe 的参数名（用户审计清单 + 常见变体）
+    # 带参 URL 的参数分类（第八十二轮建、第八十三轮扩）：
+    # 同一参数名不同类，打法不同——url/target 类是 SSRF 面，id/q 类是
+    # 注入面，path/file 类才是文件读取面。
     _LFI_PARAMS = frozenset((
-        "path", "file", "page", "dir", "lang", "url", "doc", "folder",
+        "path", "file", "page", "dir", "lang", "doc", "folder",
         "template", "php_path", "include", "loc", "show", "site", "cat",
         "pg", "view", "content", "action", "f", "p", "d", "l", "u"))
+    _SSRF_PARAMS = frozenset((
+        "url", "uri", "target", "dest", "callback", "redirect",
+        "webhook", "src", "source", "link"))
+    _SQTI_PARAMS = frozenset((
+        "id", "q", "search", "keyword", "name", "item", "pid",
+        "user", "sort"))
 
-    def _auto_web_probes(self, bases: list, parts: list) -> list:
-        """自动触发层（第八十二轮审计）：确定性层看到攻击面直接打——
-          ① URL 带 ?path= ?file= ?page= ?dir= ?lang= ?url= -> lfi_probe
-             每参数一发（封顶 2 个参数，别把靶子打疼）；
-          ② 页面含 <form> -> web_forms（字段/CSRF/提交模板摊平）。
-        结果追加进 parts（即 pre_recon 的内容）。模型只做利用决策，
-        不需要「想起」用这些工具。返回跑过的探针名单（进事件/摘要）。"""
+    def _auto_web_probes(self, bases: list, parts: list,
+                         budget_s: int | None = None) -> list:
+        """自动触发层（第八十二轮建，第八十三轮审计补强）：
+          ① 爬同源子页（封顶 6 个）——日志里实际出现的是 /upload.php、
+             /login、/services.php?lang=、/api/userdata?path=，全在子页，
+             只打首页命中率太低；
+          ② 带参 URL 按类触发：ssrf 类 -> ssrf_meta、lfi 类 -> lfi_probe、
+             注入类 -> sqli_probe（每类每 base 封顶 1-2 发）；
+          ③ 含 <form> 的页面 -> web_forms（file 字段给 files= 模板）。
+        整段总预算封顶（默认 auto_probe_budget_s=40s）——旧版最坏
+        2 参 x 60s + forms + cve 能吃掉 3-4min，quick pass 被挤爆。
+        返回跑过的探针名单（进事件/摘要/诊断）。"""
         ran: list = []
-        for base in bases[:2]:
+        t_end = time.time() + max(
+            10, int(budget_s if budget_s is not None
+                    else self.cfg.auto_probe_budget_s))
+        for base in bases[:3]:
+            if time.time() > t_end:
+                break
             try:
-                html = self.executor.http("GET", base + "/", timeout=8) or ""
+                st, _h, html = self.executor._http_raw(base + "/", 6)
             except Exception:  # noqa: BLE001
                 continue
-            if not html or len(html) < 20:
+            if st == 0 or not html or len(html) < 20:
                 continue
-            # ① 带参 URL -> lfi_probe（只认白名单参数名，封顶 2 个）
-            params: list = []
-            for m in re.finditer(r"[?&]([A-Za-z_][\w-]{0,24})=", html):
-                k = m.group(1).lower()
-                if k in self._LFI_PARAMS and k not in params:
-                    params.append(k)
-                if len(params) >= 2:
+            # 同源 <a href> / <form action> -> 子页清单（封顶 6 个）
+            pages = [base]
+            netloc = urllib.parse.urlparse(base).netloc
+            try:
+                for m in re.finditer(r"(?:href|action)=[\"']([^\"'>]+)[\"']",
+                                     html, re.I):
+                    link = m.group(1).strip()
+                    if (not link or link.startswith(("#", "mailto:",
+                                                     "javascript:"))):
+                        continue
+                    absu = urllib.parse.urljoin(base + "/", link)
+                    pu = urllib.parse.urlsplit(absu)
+                    if pu.netloc and pu.netloc != netloc:
+                        continue
+                    if (absu not in pages
+                            and not absu.lower().endswith(
+                                (".png", ".jpg", ".jpeg", ".gif", ".css",
+                                 ".js", ".ico", ".svg"))):
+                        pages.append(absu)
+                    if len(pages) >= 7:
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            fired_lfi = fired_ssrf = fired_sqli = fired_forms = 0
+            for page in pages:
+                if time.time() > t_end:
                     break
-            for k in params:
+                if page == base:
+                    page_html = html
+                else:
+                    try:
+                        st2, _h2, body2 = self.executor._http_raw(page, 5)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if st2 == 0 or not body2:
+                        continue
+                    page_html = body2
                 try:
-                    out = self.executor.lfi_probe(base, param=k, timeout=6)
-                except Exception:  # noqa: BLE001
-                    continue
-                if out and "no hit" not in out:
-                    parts.append(f"## lfi_probe (auto-run, ?{k}=)\n"
-                                 + _clip(out, 600))
-                    ran.append(f"lfi_probe:{k}")
-            # ② HTML 表单 -> web_forms
-            if re.search(r"<form[\s>]", html, re.I):
-                try:
-                    out = self.executor.web_forms(base, timeout=8)
-                except Exception:  # noqa: BLE001
-                    out = ""
-                if out and "no <form>" not in out:
-                    parts.append("## web_forms (auto-run)\n"
-                                 + _clip(out, 700))
-                    ran.append("web_forms")
+                    qs = urllib.parse.urlsplit(page).query
+                    keys = list(dict.fromkeys(
+                        k.lower() for k, _ in
+                        urllib.parse.parse_qsl(qs, keep_blank_values=True)))
+                except ValueError:
+                    keys = []
+                # 类优先级：ssrf > lfi > sqli（每页至多触发一类一发）
+                ssrf_k = next((k for k in keys if k in self._SSRF_PARAMS), "")
+                lfi_k = next((k for k in keys if k in self._LFI_PARAMS), "")
+                sqli_k = next((k for k in keys if k in self._SQTI_PARAMS), "")
+                if ssrf_k and fired_ssrf < 1:
+                    fired_ssrf += 1
+                    try:
+                        out = self.executor.ssrf_meta(page, param=ssrf_k,
+                                                      timeout=6)
+                    except Exception:  # noqa: BLE001
+                        out = ""
+                    if out and "no metadata hit" not in out:
+                        parts.append(f"## ssrf_meta (auto-run, ?{ssrf_k}=)\n"
+                                     + _clip(out, 600))
+                        ran.append(f"ssrf_meta:{ssrf_k}")
+                elif lfi_k and fired_lfi < 2:
+                    fired_lfi += 1
+                    try:
+                        out = self.executor.lfi_probe(page, param=lfi_k,
+                                                      timeout=6)
+                    except Exception:  # noqa: BLE001
+                        out = ""
+                    if out and "no hit" not in out:
+                        parts.append(f"## lfi_probe (auto-run, ?{lfi_k}=)\n"
+                                     + _clip(out, 600))
+                        ran.append(f"lfi_probe:{lfi_k}")
+                elif sqli_k and fired_sqli < 1:
+                    fired_sqli += 1
+                    try:
+                        out = self.executor.sqli_probe(page, param=sqli_k,
+                                                       timeout=6)
+                    except Exception:  # noqa: BLE001
+                        out = ""
+                    if out and "no injection shape" not in out:
+                        parts.append(f"## sqli_probe (auto-run, ?{sqli_k}=)\n"
+                                     + _clip(out, 600))
+                        ran.append(f"sqli_probe:{sqli_k}")
+                # 含表单的页面 -> web_forms（封顶 2 页）
+                if (re.search(r"<form[\s>]", page_html, re.I)
+                        and fired_forms < 2):
+                    fired_forms += 1
+                    try:
+                        out = self.executor.web_forms(page, timeout=8)
+                    except Exception:  # noqa: BLE001
+                        out = ""
+                    if out and "no <form>" not in out:
+                        parts.append(f"## web_forms (auto-run, {page})\n"
+                                     + _clip(out, 700))
+                        ran.append("web_forms")
         return ran
 
     def _notes_text(self, code: str) -> str:
@@ -1340,17 +1507,25 @@ class Driver:
                                             partial=partial_in,
                                             zero_retry=zero_retry,
                                             flag_count=int(getattr(ch, "flag_count", 0) or 0))
-        deadline = time.time() + budget
+        deadline = self._challenge_deadline(budget)
         # 专家 review #2：给 recovery/驾驶舱预留一片预算——主 solver 若把
         # deadline 吃满，deadline - now <= 0 会让 recover_budget=0、整个
         # recovery 被跳过。预留 ~20%（夹 45s~240s）：主 solver 用
         # solve_deadline，recovery 用满 deadline。
         recover_reserve = min(240.0, max(45.0, budget * 0.2))
+        # 第八十三轮：deadline 被夹短时窗口同步缩——预留跟着缩（地板
+        # 15s），否则 solve_deadline 为负、solver 一秒都拿不到。
+        recover_reserve = min(recover_reserve,
+                              max(15.0, (deadline - time.time()) * 0.5))
         solve_deadline = deadline - recover_reserve
         steps_cap = self._steps_cap_for(budget, first_pass)
         outcome = {"code": code, "flags": [], "status": "unknown",
                    "attempts": 0, "tools_used": {}, "fail_submits": 0,
-                   "hint_used": False}
+                   "hint_used": False,
+                   # 第八十三轮审计·自报诊断再加两格：recon 耗时 /
+                   # 自动探针名单 / 停机原因（stdout + summary 聚合）。
+                   "recon_ms": 0, "auto_ran": [], "stopped_early": False,
+                   "stop_reason": ""}
 
         # start container (idempotent; 官方须知：503/超时可重试直到成功——第 3 条)
         addrs: list = []
@@ -1390,6 +1565,7 @@ class Driver:
             time.sleep(5)
         if not started:
             outcome["status"] = "start_failed"
+            outcome["stop_reason"] = self._stop_reason_for(outcome)
             return outcome
 
         with self._lock:
@@ -1444,6 +1620,10 @@ class Driver:
         recon = self._auto_recon(addrs, code) if addrs else ""
         if recon:
             self.log_event("auto_recon", code=code, chars=len(recon))
+        # 第八十三轮：recon 元数据进 outcome（recon_ms / auto_ran）。
+        _rmeta = self._recon_meta.get(code) or {}
+        outcome["recon_ms"] = int(_rmeta.get("recon_ms") or 0)
+        outcome["auto_ran"] = list(_rmeta.get("auto_ran") or [])
 
         # hint 策略（官方文档 §5.3：hint 可能为空，为空时扣分比例为 0）：
         #   AGENT_USE_HINT=1  -> 解题前直接取（旧行为，扣分确定）；
@@ -1580,6 +1760,7 @@ class Driver:
             outcome["tools_used"] = report.get("tools_used") or {}
             outcome["fail_submits"] = int(report.get("fail_submits") or 0)
             outcome["hint_used"] = bool(report.get("hint_used"))
+            outcome["stopped_early"] = stalled_early
             with self._lock:
                 self._auto_submits += int(report.get("auto_submits") or 0)
             # status 口径：本题已受理旗总数（跨趟并集）vs 总旗数。
@@ -1766,6 +1947,7 @@ class Driver:
         with self._lock:
             self._in_flight.discard(code)
         self._active_code = None
+        outcome["stop_reason"] = self._stop_reason_for(outcome)
         return outcome
 
     # ------------------------------------------------------------ cockpit
@@ -1883,13 +2065,16 @@ class Driver:
         merged = list(dict.fromkeys(outcome["flags"] + route_flags))
         outcome["flags"] = merged
         # 第八十二轮：路线的工具计数/失败提交也并进本题诊断账
+        # （第八十三轮修：outcome 可能是调用方给的简装 dict——
+        #   setdefault/get 防御，test_cockpit 的最小 outcome 不再炸）
         for box in boxes:
             _r = box.get("report") or {}
+            _tu = outcome.setdefault("tools_used", {})
             for k, v in (_r.get("tools_used") or {}).items():
-                outcome["tools_used"][k] = (
-                    outcome["tools_used"].get(k, 0) + int(v or 0))
-            outcome["fail_submits"] += int(_r.get("fail_submits") or 0)
-            outcome["hint_used"] = (outcome["hint_used"]
+                _tu[k] = _tu.get(k, 0) + int(v or 0)
+            outcome["fail_submits"] = (outcome.get("fail_submits", 0)
+                                       + int(_r.get("fail_submits") or 0))
+            outcome["hint_used"] = (outcome.get("hint_used", False)
                                     or bool(_r.get("hint_used")))
         with self._lock:
             self._auto_submits += sum(
@@ -2036,6 +2221,21 @@ class Driver:
         for r in self.results.values():
             for k, v in (r.get("tools_used") or {}).items():
                 _tool_totals[k] = _tool_totals.get(k, 0) + int(v or 0)
+        # 第八十三轮审计·自报诊断聚合：每题停机原因分布 / 自动探针
+        # 总发数 / recon 平均耗时——「新工具用没用、时间花在哪、
+        # 收尾为什么空转」三问，沙箱日志拿不到也能答。
+        _stop_reasons: dict = {}
+        _auto_runs = 0
+        _recon_ms_list: list = []
+        for r in self.results.values():
+            _sr = r.get("stop_reason") or ""
+            if _sr:
+                _stop_reasons[_sr] = _stop_reasons.get(_sr, 0) + 1
+            _auto_runs += len(r.get("auto_ran") or [])
+            if r.get("recon_ms"):
+                _recon_ms_list.append(int(r["recon_ms"]))
+        _recon_avg = (round(sum(_recon_ms_list) / len(_recon_ms_list))
+                      if _recon_ms_list else 0)
         summary = {
             "solved": solved,
             "touched": len(self.results),
@@ -2055,6 +2255,9 @@ class Driver:
             "hail_mary_submits": self._auto_submits,
             "tool_calls_by_tool": _tool_totals,
             "tool_calls_total": sum(_tool_totals.values()),
+            "stop_reasons": _stop_reasons,
+            "auto_probe_runs": _auto_runs,
+            "recon_ms_avg": _recon_avg,
             "llm_model": getattr(self.llm, "last_model", ""),
             "results_file": self.results_path,
         }
@@ -2084,6 +2287,16 @@ class Driver:
         for r in self.results.values():
             for k, v in (r.get("tools_used") or {}).items():
                 _tool_totals[k] = _tool_totals.get(k, 0) + int(v or 0)
+        _stop_reasons: dict = {}
+        _auto_runs = 0
+        _recon_ms_list: list = []
+        for r in self.results.values():
+            _sr = r.get("stop_reason") or ""
+            if _sr:
+                _stop_reasons[_sr] = _stop_reasons.get(_sr, 0) + 1
+            _auto_runs += len(r.get("auto_ran") or [])
+            if r.get("recon_ms"):
+                _recon_ms_list.append(int(r["recon_ms"]))
 
         return {
             "solved": 0,
@@ -2101,6 +2314,10 @@ class Driver:
             "hail_mary_submits": self._auto_submits,
             "tool_calls_by_tool": _tool_totals,
             "tool_calls_total": sum(_tool_totals.values()),
+            "stop_reasons": _stop_reasons,
+            "auto_probe_runs": _auto_runs,
+            "recon_ms_avg": (round(sum(_recon_ms_list) / len(_recon_ms_list))
+                             if _recon_ms_list else 0),
             "llm_model": g("last_model", ""),
             "results_file": self.results_path,
         }
@@ -2142,7 +2359,40 @@ class Driver:
                                            code=ch.unique_code,
                                            queue_left=len(self._queue))
                         else:
-                            _idle = True
+                            if not self._sprint_built:
+                                # 第八十三轮审计：partial 可能已被本趟
+                                # 弹出队列（打过了），此时队列里没有
+                                # partial，worker 会空转到时间耗尽。从
+                                # results 重建：落了旗的题重新入队并清
+                                # _attempted（收尾窗口再给一轮火力）。
+                                self._sprint_built = True
+                                _have = {c.unique_code for c in self._queue}
+                                _added = 0
+                                for _ch2 in self._sprint_partials():
+                                    if _ch2.unique_code not in _have:
+                                        self._queue.append(_ch2)
+                                        self._attempted.discard(
+                                            _ch2.unique_code)
+                                        _added += 1
+                                if _added:
+                                    self.log_event("sprint_queue_rebuilt",
+                                                   added=_added)
+                                    continue
+                            # 第八十三轮修（test_full_run 饿死）：sprint
+                            # 从 t=0 就激活的短程跑（10min 档）里，零旗题
+                            # 还没碰过就干等 = 必零产。整段预算还在（>2min）
+                            # 就照打队列——有打有不吃亏；只剩零头才真干等
+                            # （audit82 的 0.5s 档照旧 idle）。
+                            _fresh = [c for c in self._queue
+                                      if c.unique_code not in self._attempted]
+                            if _fresh and self.time_left() > 120:
+                                ch = _fresh[0]
+                                self._queue.remove(ch)
+                                self.log_event("sprint_fresh_pick",
+                                               code=ch.unique_code,
+                                               queue_left=len(self._queue))
+                            else:
+                                _idle = True
                     else:
                         ch = self._queue.pop(0)
                     if not _idle:
@@ -2280,7 +2530,10 @@ class Driver:
                       f"attempts={self._attempts.get(ch.unique_code, 0)} "
                       f"tools_used={_tu_s} "
                       f"fail_submits={outcome.get('fail_submits', 0)} "
-                      f"hint_used={outcome.get('hint_used', False)}",
+                      f"hint_used={outcome.get('hint_used', False)} "
+                      f"stop_reason={outcome.get('stop_reason') or '-'} "
+                      f"recon_ms={outcome.get('recon_ms', 0)} "
+                      f"auto_ran={','.join(outcome.get('auto_ran') or []) or '-'}",
                       flush=True)
 
                 # reconcile: drop queue entries that are completed now
@@ -2325,7 +2578,10 @@ class Driver:
         if self._stop:
             return False
         if self.time_left() < self.cfg.second_pass_min * 60:
-            return False
+            # 第八十三轮审计：收尾窗口活跃且还有可再打的 partial 时，
+            # 不因 <20min 直接退——否则某趟结束剩 10~19min 时既不进
+            # 新一趟也不进 sprint，最后这段预算白白扔掉。
+            return bool(self._sprint_active() and self._sprint_partials())
         # run 75495 疑点之一：单次探针抖动（TransportError）直接判 False，
         # 整个扫尾循环当场收工——248min 剩 212min 预算就白扔。重试 3 次，
         # 全败才认（任务真死时三次都会败，语义不变）。

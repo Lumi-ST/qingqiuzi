@@ -302,8 +302,10 @@ class AutoWebProbesTest(unittest.TestCase):
         drv = Driver(_cfg(), llm=object())
         parts: list = []
         ran = drv._auto_web_probes([self.site.base + "/plain"], parts)
-        self.assertEqual(ran, [])                  # ?foo= 不在白名单
-        self.assertEqual(parts, [])
+        # ?foo= 不在白名单 -> lfi_probe 不打。
+        # （第八十三轮后自动层会爬子页：/x?foo= 的页面带 <form>，
+        #   web_forms 正常触发——与本断言无关，只管 foo 不触发 lfi。）
+        self.assertNotIn("lfi_probe:foo", ran)
         drv.executor.shutdown_background()
 
     def test_auto_recon_includes_probe_header(self):

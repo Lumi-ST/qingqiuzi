@@ -29,9 +29,12 @@
   + 内置 payload + nuclei 模板路径) → **cve_probe** 或 nuclei_scan 真发一遍。
   情报层之前别徒手拼探测。
 - **带参 URL**：`?path= ?file= ?page= ?dir=` → **lfi_probe**(穿越深度/编码变体/
-  php://filter/绝对路径一发射完)；注入相(`?id= ?cat= ?q=`) → **sqlmap_scan**。
+  php://filter/绝对路径一发射完；GET 打不中会自动补 POST 档)；注入相
+  (`?id= ?cat= ?q= ?search=`) → **sqli_probe**(轻量三发：引号报错/布尔盲注/
+  时间盲注，零成本) → 命中再 **sqlmap_scan** 深扫，别上来就 sqlmap。
 - **表单页/上传页/登录墙** → **web_forms** 先看：字段名、hidden CSRF、按钮
-  name 全摊平并给现成提交模板——看了再猜。
+  name 全摊平并给现成提交模板(file 字段直接给 `http files={...}` 模板 +
+  绕过清单)——看了再猜。
 - **上传绕过清单**(a-15 教训)：扩展名黑名单 → `.phtml/.php5/.phar` →
   双后缀 `x.php.jpg` + `.user.ini`/`.htaccess` 改解析规则 → content-type 伪装 +
   **GIF89a 魔术字节** → 传完拿**回显路径二次验证**(响应回显保存路径 = 打中，
@@ -46,8 +49,9 @@
   **cve_match**(组件指纹直达 payload，见 AI/数据组件段) → 未授权 API 端点是
   金矿(/api/、/interfaces/、/mlflow/plugins、/run/) → 文件读组件
   (Gradio component_server、`?path=` 参数)直接 **lfi_probe** 一发。
-- **协议题 SOP**(f1/f2 教训)：banner → `HELP`/`LIST`/`STATUS`/空行枚举 →
-  字段边界摸清(分隔符/长度/换行语义) → **pwntools 写循环批量打**，别手敲。
+- **协议题 SOP**(f1/f2 教训)：**proto_sweep**(banner + HELP/LIST/STATUS/
+  INFO/VERSION/GET/PUT/AUTH/空行/长行一发射完，看哪些词有应答) → 字段边界
+  摸清(分隔符/长度/换行语义) → **pwntools 写循环批量打**，别手敲、别盲发 tcp。
 - **二进制题** → **bin_triage**(类型/保护/符号/字符串/ROP 一次出)；
   Java 反序列化 → `/opt/agent/jars/ysoserial-all.jar`、JNDI → marshalsec。
 - **见 token 先 jwt_probe**(alg=none/弱密钥/kid)；**见哈希先 hash_crack**
@@ -68,7 +72,8 @@
   **bin_triage 工具**(一次出全)、**ysoserial/marshalsec**(/opt/agent/jars/)
 - 其他: tmux(长任务挂后台)、socat/nc(转发与 shell)、python3 写 exploit 存工作目录再跑
 - 一等公民工具(别徒手)：**lfi_probe**(路径穿越)、**web_forms**(表单解析)、
-  **ssrf_meta**(云元数据)、**jwt_probe**、**hash_crack**、**crypto_probe**、
+  **ssrf_meta**(云元数据)、**sqli_probe**(轻量注入三发)、**proto_sweep**
+  (TCP 服务协议分诊)、**jwt_probe**、**hash_crack**、**crypto_probe**、
   **cve_match/cve_probe**、**sqlmap_scan**、**dir_scan**、**nuclei_scan**
 - 知识库: **kb_lookup 工具**(技能库已烤进镜像 /opt/agent/kb)——GTFOBins 命令谱、
   payload 大全(60 类漏洞)、6 套渗透技能包、1072 篇索引。卡住时先
